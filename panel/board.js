@@ -1,12 +1,14 @@
 import { OperatorSession, credentialRefusal } from '../shared/operator.js'
 import { clock, createStore } from '../shared/skin-kit.js'
-import { encodeRoute } from '../routes.mjs'
+import { apiOrigin, encodeRoute } from '../routes.mjs'
 
 const $ = id => document.getElementById(id)
 const canceled = () => new DOMException('Session changed', 'AbortError')
 const say = text => { $('status').textContent = text }
 let workspace = null
-let endpoint = ''
+let endpoint = null
+let probe = null
+let reachable = false
 let account = null
 let view = null
 
@@ -48,15 +50,82 @@ function forget(message = '') {
   $('board-view').hidden = true
   $('login').hidden = false
   $('connect').reset()
-  $('sign-in').disabled = !workspace || !endpoint
+  $('server-address').disabled = false
+  $('credential').removeAttribute('aria-invalid')
+  $('sign-in').disabled = !reachable
   say(message)
 }
 
+function loginState(ready, message, action = '') {
+  reachable = ready
+  $('server-status').textContent = message
+  $('check-server').hidden = !action
+  $('check-server').textContent = action
+  $('connect').hidden = !ready
+  $('sign-in').disabled = !ready || !!account
+}
+
+async function checkServer() {
+  probe?.abort()
+  const current = probe = new AbortController()
+  if (!workspace) return loginState(false, 'Select an Orca workspace to connect.')
+  if (endpoint === null) return loginState(false, 'Reading the server address…')
+  let origin
+  try { origin = apiOrigin(endpoint) } catch {
+    $('server-address').value = ''
+    return loginState(false, 'Enter the address of your Yak server.', 'Use this server')
+  }
+  $('server-address').value = origin
+  loginState(false, 'Checking the server…')
+  try {
+    const response = await orca.plugin.request('yak.request', {op: 'server', endpoint}, {signal: current.signal, timeoutMs: 10000})
+    if (current.signal.aborted) return
+    const {protocol} = unpack(response).data || {}
+    if (protocol?.name !== 'yak' || !protocol.versions?.includes('1')) {
+      return loginState(false, 'This address did not return a Yak v1 server. Check the address.', 'Check again')
+    }
+    loginState(true, '')
+  } catch {
+    if (!current.signal.aborted) loginState(false, 'Couldn’t reach Yak. Check that the server is running or enter another address.', 'Check again')
+  }
+}
+
+$('server-address').oninput = () => {
+  probe?.abort()
+  $('connect').reset()
+  say('')
+  loginState(false, 'Use HTTPS for a remote server, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+}
+$('server-form').onsubmit = async event => {
+  event.preventDefault()
+  if (account) return
+  let next
+  try { next = apiOrigin($('server-address').value.trim()) } catch {
+    loginState(false, 'Enter the server address without a path. Use HTTPS, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+    $('server-address').focus()
+    return
+  }
+  if (next === endpoint) return checkServer()
+  const current = probe = new AbortController()
+  loginState(false, 'Saving the server address…')
+  try {
+    await orca.host.call('settings.set', { key: 'apiUrl', value: next })
+    if (!current.signal.aborted) await readSetting()
+  } catch {
+    if (!current.signal.aborted) loginState(false, 'Couldn’t save the address. Try again or set Yak server URL in Orca’s plugin settings.', 'Try again')
+  }
+}
+$('server-guide').onclick = async event => {
+  event.preventDefault()
+  try { await orca.host.call('shell.openExternal', {url: $('server-guide').href}) }
+  catch { say('You can also find the server setup guide in the plugin README.') }
+}
 function setWorkspace(context) {
   const next = context?.workspaceId || null
   if (workspace !== next) {
     workspace = next
     forget()
+    void checkServer()
   }
   $('workspace').textContent = context?.displayName || 'No workspace'
 }
@@ -65,11 +134,8 @@ function setEndpoint(value) {
   if (next !== endpoint) {
     endpoint = next
     forget()
+    void checkServer()
   }
-  try {
-    const url = new URL(next)
-    $('endpoint').textContent = url.origin
-  } catch { $('endpoint').textContent = 'Set the Yak API URL in plugin settings.' }
 }
 orca.on('workspace.changed', ({ context }) => setWorkspace(context))
 let settingRead = 0
@@ -181,11 +247,13 @@ function preferenceKey(a) {
 
 $('connect').onsubmit = async event => {
   event.preventDefault()
-  if (account || !workspace || !endpoint) return
+  if (account || !workspace || !reachable) return
   const credential = $('credential').value.trim()
   if (!credential) return
   const a = account = { workspace, endpoint, credential }
   $('connect').reset()
+  $('credential').removeAttribute('aria-invalid')
+  $('server-address').disabled = true
   $('sign-in').disabled = true
   say('Connecting…')
   try {
@@ -226,7 +294,12 @@ $('connect').onsubmit = async event => {
     $('login').hidden = true
     $('board-view').hidden = false
     say('')
-    if (!boards.length) { say('No visible boards.'); return }
+    if (!boards.length) {
+      $('list').hidden = true
+      $('board').disabled = $('channel').disabled = true
+      say('No boards are visible to this token. Ask your board administrator for read access.')
+      return
+    }
     const lastBoard = saved?.board || saved
     if (boards.some(b => b.id === lastBoard)) {
       $('board').value = lastBoard
@@ -234,7 +307,18 @@ $('connect').onsubmit = async event => {
     }
     selectBoard()
   } catch (error) {
-    if (account === a) forget(error.message)
+    if (account !== a) return
+    if (error.status === 401) {
+      forget('Yak rejected this token. Paste a fresh token for this server.')
+      $('credential').setAttribute('aria-invalid', 'true')
+      $('credential').focus()
+    } else {
+      forget(error.message)
+      if (error.problem?.code === 'transport_unavailable') {
+        say('')
+        void checkServer()
+      }
+    }
   }
 }
 
@@ -248,6 +332,7 @@ $('disconnect').onclick = async () => {
   } else forget()
 }
 window.addEventListener('pagehide', () => {
+  probe?.abort()
   const op = account?.operator
   if (op?.active) void op.end({ keepalive: true })
   forget()

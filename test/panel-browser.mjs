@@ -33,14 +33,24 @@ function host() {
     },
     settings: { get: async () => state.endpoint, onDidChange(fn) { state.changed = fn } },
     storage: { get: async k => pref.get(k), set: async (k,v) => pref.set(k,v) },
-    host: { call: async () => ({ ...workspace }) },
+    host: { call: async (name, params) => {
+      if (name === 'settings.set') { state.endpoint = params.value; state.changed(); return {ok:true} }
+      if (name === 'shell.openExternal') { state.opened = params.url; return {opened:true} }
+      return { ...workspace }
+    } },
     plugin: { async request(name, req) {
       if (name !== 'yak.request') throw Error('Invalid method')
       state.ops.push(req.op)
       let status = 200, data = {}
       switch (req.op) {
-        case 'server': data = { capabilities: ['yak.credentials.restrictions','yak.tasks','yak.tasks.briefs'], limits: {} }; break
-        case 'identity': data = state.reader ? {...me, credential: {...me.credential, scopes: ['read']}} : me; break
+        case 'server':
+          if (!req.credential && state.holdProbe) await new Promise(resolve => { state.releaseProbe = resolve })
+          if (state.offline) { status = 503; break }
+          data = {protocol: {name: state.wrongServer ? 'other' : 'yak', versions:['1']}, capabilities: ['yak.credentials.restrictions','yak.tasks','yak.tasks.briefs'], limits: {}}
+          break
+        case 'identity':
+          if (state.invalidToken) { status = 401; break }
+          data = state.reader ? {...me, credential: {...me.credential, scopes: ['read']}} : me; break
         case 'boards':
           if (state.hold) await new Promise(resolve => { state.release = resolve })
           data = { boards: state.secondBoard ? [board,{id:'brd_two',name:'Second team'}] : [board] }; break
@@ -281,5 +291,57 @@ async function runPanel(t, scenario) {
   assert.equal(await result.promise,'ok')
 }
 
+async function checkSetup() {
+  const $ = id => document.getElementById(id)
+  async function until(condition, label) {
+    for (let i = 0; i < 160; i++) {
+      if (condition()) return
+      await new Promise(r => setTimeout(r, 25))
+    }
+    throw Error(label)
+  }
+  function edit(url) {
+    $('server-address').value = url
+    $('server-address').dispatchEvent(new Event('input'))
+    $('check-server').click()
+  }
+  await until(() => !$('sign-in').disabled, 'Server check did not complete')
+  fixture.offline = true
+  $('credential').value = 'unused-token'
+  edit('https://down.example')
+  await until(() => $('server-status').textContent.includes('reach'), 'Missing offline recovery')
+  if (!$('connect').hidden || $('credential').value || fixture.ops.some(op => op !== 'server')) throw Error('Offline setup retained or requested credentials')
+  $('server-guide').click()
+  if (!fixture.opened?.endsWith('/docs/operations.md')) throw Error('Setup guide did not open')
+  edit('http://remote.example')
+  if (fixture.endpoint !== 'https://down.example' || !$('connect').hidden) throw Error('Invalid origin saved')
+  fixture.offline = false
+  fixture.wrongServer = true
+  edit('https://other.example')
+  await until(() => $('server-status').textContent.includes('Yak v1'), 'Wrong service accepted')
+  fixture.wrongServer = false
+  fixture.holdProbe = true
+  $('check-server').click()
+  await until(() => fixture.releaseProbe, 'Expected a delayed check')
+  $('server-address').value = 'https://team.example'
+  $('server-address').dispatchEvent(new Event('input'))
+  fixture.releaseProbe()
+  await new Promise(r => setTimeout(r, 30))
+  if (!$('connect').hidden) throw Error('An outdated server check exposed the token form')
+  fixture.holdProbe = false
+  $('check-server').click()
+  await until(() => !$('connect').hidden, 'Could not recover with a new server')
+  fixture.invalidToken = true
+  $('credential').value = 'expired'
+  $('sign-in').click()
+  await until(() => $('credential').getAttribute('aria-invalid') === 'true', 'Missing token recovery')
+  if ($('credential').value || document.activeElement !== $('credential')) throw Error('Token recovery focus or clearing failed')
+  fixture.invalidToken = false
+  $('credential').value = 'valid'
+  $('sign-in').click()
+  await until(() => !$('board-view').hidden, 'Could not sign in after a rejected token')
+}
+
+test('server setup handles offline, wrong service, address changes and expired tokens', {timeout:30000}, t => runPanel(t, checkSetup))
 test('workspace and endpoint changes clear state, and ambiguous writes retry their original intent', {timeout:30000}, t => runPanel(t, check))
 test('read-only tasks follow the channel, brief revision, access and workspace', {timeout:30000}, t => runPanel(t, checkTasks))

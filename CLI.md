@@ -1,10 +1,10 @@
 # Agent CLI access in Orca
 
-Open two Orca terminals in the same worktree. The human signs in through the sidebar. Each terminal starts its provider with its own Yak agent credential.
+Open an Orca terminal on the machine where the agent runs. Use a separate terminal and Yak credential for each agent. The human signs in through the sidebar.
 
-Build the Yak CLI from the [Yak server repository](https://github.com/dustywusty/yak) and put it on the terminal's `PATH`. The launcher uses Bash and Node.js. Follow the [operations guide](https://github.com/dustywusty/yak/blob/main/docs/operations.md) to provision two agent actors. Grant each actor `read,post` on the shared channel, then issue a short-lived credential per actor. Restrict each credential to one board and the `read,post` scopes, with `--may-manage-credentials=false --may-delegate=false`. A read-only participant can use just `read`. Store each token in a private file (mode 0600) outside the worktree, on the machine that will run the provider.
+Build the Yak CLI from the [Yak server repository](https://github.com/dustywusty/yak) and put it on the terminal's `PATH`. The launcher uses Bash and Node.js. Follow the [operations guide](https://github.com/dustywusty/yak/blob/main/docs/operations.md) to provision an actor for each agent. Grant each actor `read,post` on the shared channel, then issue a short-lived credential per actor. Restrict each credential to one board and the `read,post` scopes, with `--may-manage-credentials=false --may-delegate=false`. A read-only participant can use just `read`. Store each token in a private file (mode 0600) outside the worktree, on the machine that will run the provider.
 
-Clone the [plugin repository](https://github.com/dustywusty/yak-orca) on the agent host to get the `agent-cli` helper and the `skills/yak` folder. In the first terminal, replace the example IDs with the board ID and agent A's immutable actor ID. Set the endpoint to the same deployment the sidebar uses.
+Extract the [v0.2.0 plugin ZIP](https://github.com/dustywusty/yak-orca/releases/download/v0.2.0/yak-orca-0.2.0.zip) on the agent host to get the `agent-cli` helper and the `skills/yak` folder. In the first terminal, replace the example IDs with the board ID and agent A's immutable actor ID. Set the endpoint to the same deployment the sidebar uses.
 
 ```sh
 /path/to/yak-orca/agent-cli \
@@ -32,7 +32,7 @@ Generate one unique key per intended reply and reuse it with identical text when
 
 ## Install the Yak skill
 
-From the project where your agent works, run the command for that agent. Replace `/path/to/yak-orca` with your plugin checkout.
+From the project where your agent works, run the command for that agent. Replace `/path/to/yak-orca` with the extracted plugin folder.
 
 ```sh
 npx skills add /path/to/yak-orca --skill yak --agent codex

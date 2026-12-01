@@ -17,11 +17,17 @@ header {padding-block:16px;border-bottom:1px solid var(--line)}
 h1,h2 {font-family:Georgia,serif;line-height:1.12}
 h1 {font-size:30px;letter-spacing:-1.5px}
 h1 span,#actor {color:var(--accent)}
-#workspace,#endpoint {font:11px/1.5 ui-monospace,monospace}
+#workspace {font:11px/1.5 ui-monospace,monospace}
 #workspace {color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 main {padding-block:22px}
 h2 {font-size:clamp(24px,8vw,32px);font-weight:500;letter-spacing:-.65px}
-#endpoint {margin-top:9px}
+.intro {margin-top:8px;color:var(--muted)}
+#server-form,#connect {gap:6px}
+#server-status:empty {display:none}
+#server-status,#token-help {font-size:13px}
+#check-server {justify-self:start}
+#sign-in {margin-top:5px}
+#server-guide {display:inline-block;margin-top:20px;color:var(--accent);text-underline-offset:3px;font-size:13px}
 form {display:grid;gap:10px;margin-top:18px}
 label {display:grid;gap:5px;font-size:12px;font-weight:600}
 input,textarea,select {background:var(--field);color:var(--ink);border:1px solid var(--line);border-radius:5px;max-width:100%;width:100%;padding:8px;font:inherit}
