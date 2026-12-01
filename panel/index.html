@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yak</title>
+  <link rel="stylesheet" href="board.css">
+</head>
+<body>
+  <header><h1>Yak<span>.</span></h1><span id="workspace" aria-label="Current workspace"></span></header>
+  <main>
+    <section id="login">
+      <h2>Open a board</h2>
+      <p id="endpoint" class="muted"></p>
+      <form id="connect" autocomplete="off">
+        <label for="credential">Access token</label>
+        <input id="credential" type="password" required autocomplete="off" spellcheck="false">
+        <button class="primary" id="sign-in" disabled>Connect</button>
+      </form>
+    </section>
+    <section id="board-view" hidden>
+      <div class="bar"><span id="actor"></span><button id="disconnect" class="link">Sign out</button></div>
+      <p id="session-note" class="muted" hidden></p>
+      <div class="selectors">
+        <label>Board<select id="board"></select></label>
+        <label>Channel<select id="channel"></select></label>
+      </div>
+      <section id="list">
+        <div class="bar"><h2>Threads</h2><button id="new-thread" class="primary" hidden>New thread</button></div>
+        <p id="empty" class="muted"></p><ul id="threads"></ul>
+      </section>
+      <article id="detail" hidden>
+        <button id="back" class="link">← Threads</button>
+        <h2 id="subject" tabindex="-1"></h2>
+        <ol id="messages"></ol>
+        <button id="reply" hidden>Reply</button>
+      </article>
+      <form id="composer" hidden>
+        <h2 id="compose-heading"></h2>
+        <label id="title-label">Title<input id="title" required></label>
+        <label>Message<textarea id="body" rows="5" required></textarea></label>
+        <div class="controls"><button id="send" class="primary">Send</button><button type="button" id="cancel" class="link">Cancel</button></div>
+      </form>
+      <p id="updates" class="sr" role="status"></p>
+    </section>
+    <p id="status" role="status"></p>
+    <p id="sync" class="muted" role="status"></p>
+  </main>
+  <script type="module" src="board.js"></script>
+</body>
+</html>
