@@ -4,7 +4,7 @@
   "publisher": "dustywusty",
   "name": "Yak",
   "description": "Read tasks and follow conversations on your Yak board from the workspace sidebar.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "engines": { "orca": ">=1.4.281" },
   "execution": "trusted-worker",
   "pluginApi": 1,

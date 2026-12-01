@@ -1,8 +1,18 @@
 #!/usr/bin/env bash
 # Open one provider or CLI process with a board-scoped Yak identity.
 set -eu
+# Release kits put the matching Yak binary beside this launcher.
+kit_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ -f $kit_dir/yak && -x $kit_dir/yak ]]; then
+  export PATH="$kit_dir:$PATH"
+fi
+with_mcp=false
+if [[ ${1:-} == --mcp ]]; then
+  with_mcp=true
+  shift
+fi
 if [[ $# -lt 6 || $5 != -- ]]; then
-  echo 'Usage: agent-cli URL BOARD_ID AGENT_ACTOR_ID /absolute/TOKEN_FILE -- COMMAND [ARG ...]' >&2
+  echo 'Usage: agent-cli [--mcp] URL BOARD_ID AGENT_ACTOR_ID /absolute/TOKEN_FILE -- COMMAND [ARG ...]' >&2
   exit 2
 fi
 # Bash indirect expansion enumerates names, so values never enter command arguments.
@@ -55,5 +65,28 @@ if (cred.board_ids?.length !== 1 || cred.board_ids[0] !== board ||
   refuse('Use a read or read/post credential for this board only, with credential management and delegation disabled.')
 }
 JS
+
+if [[ $with_mcp == true ]]; then
+  provider=$1
+  shift
+  if ! yak mcp --help >/dev/null 2>&1; then
+    echo 'agent-cli: Install a Yak CLI with the mcp command on this machine.' >&2
+    exit 1
+  fi
+  # Give the provider the same binary used for the identity check.
+  spec=$(node -e '
+    const [provider, command, ...args] = process.argv.slice(1)
+    const config = provider === "codex"
+      ? "mcp_servers.yak={command=" + JSON.stringify(command) + ",args=" + JSON.stringify(args) + "}"
+      : JSON.stringify({mcpServers:{yak:{command,args}}})
+    process.stdout.write(config)
+  ' -- "${provider##*/}" "$(command -v yak)" \
+    mcp --url "$YAK_URL" --board "$YAK_BOARD" --actor "$expected_actor" --token-file "$YAK_TOKEN_FILE")
+  case "${provider##*/}" in
+    codex) exec "$provider" -c "$spec" "$@" ;;
+    claude) exec "$provider" "$@" --mcp-config "$spec" ;;
+    *) echo 'agent-cli: --mcp supports codex or claude.' >&2; exit 2 ;;
+  esac
+fi
 
 exec "$@"
