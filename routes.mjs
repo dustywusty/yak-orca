@@ -1,5 +1,14 @@
 // The frame adapts the viewer's HTTP-shaped callbacks to named plugin operations.
 // Only the worker resolves those operations to an upstream route.
+export function apiOrigin(value) {
+  const url = new URL(value)
+  if (url.username || url.password || url.pathname !== '/' || /[?#\\]/.test(value) ||
+      !(url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))) {
+    throw Error('Invalid API origin')
+  }
+  return url.origin
+}
+
 const board = '/v1/boards/:board'
 const thread = board + '/threads/:thread'
 const snapshot = board + '/snapshots/:snapshot'
@@ -16,6 +25,7 @@ const operations = {
   messages: ['GET', thread + '/messages'],
   tasks: ['GET', board + '/tasks'],
   task: ['GET', board + '/tasks/:task'],
+  brief: ['GET', board + '/tasks/:task/briefs/:revision'],
   events: ['GET', board + '/events'],
   openSnapshot: ['POST', board + '/snapshots'],
   snapshotPage: ['GET', snapshot],

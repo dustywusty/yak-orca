@@ -1,5 +1,5 @@
 // The panel supplies one credential per request. The destination comes only from Orca settings.
-import { decodeRoute } from './routes.mjs'
+import { apiOrigin, decodeRoute } from './routes.mjs'
 import { credentialRefusal } from './shared/operator.js'
 import { parseWireJSON } from './shared/wire-json.js'
 
@@ -14,15 +14,6 @@ function problem(status, code, detail) {
 function keysWithin(object, allowed) {
   return object != null && typeof object === 'object' && !Array.isArray(object) &&
     Object.keys(object).every(key => allowed.includes(key))
-}
-
-function apiOrigin(value) {
-  const url = new URL(value)
-  if (url.username || url.password || url.pathname !== '/' || /[?#\\]/.test(value) ||
-      !(url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))) {
-    throw Error('Invalid API origin')
-  }
-  return url.origin
 }
 
 const queries = {

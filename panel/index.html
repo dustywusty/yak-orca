@@ -10,13 +10,21 @@
   <header><h1>Yak<span>.</span></h1><span id="workspace" aria-label="Current workspace"></span></header>
   <main>
     <section id="login">
-      <h2>Open a board</h2>
-      <p id="endpoint" class="muted"></p>
-      <form id="connect" autocomplete="off">
+      <h2>Connect to Yak</h2>
+      <p class="intro">Use your team's Yak server or one you run locally.</p>
+      <form id="server-form" autocomplete="off">
+        <label for="server-address">Server address</label>
+        <input id="server-address" type="url" required spellcheck="false" aria-describedby="server-status">
+        <p id="server-status" role="status" class="muted">Checking the server…</p>
+        <button type="submit" id="check-server" hidden>Check connection</button>
+      </form>
+      <form id="connect" autocomplete="off" hidden>
         <label for="credential">Access token</label>
-        <input id="credential" type="password" required autocomplete="off" spellcheck="false">
+        <input id="credential" type="password" required autocomplete="off" spellcheck="false" aria-describedby="token-help">
+        <p id="token-help" class="muted">Use a sidebar token from your board administrator.</p>
         <button class="primary" id="sign-in" disabled>Connect</button>
       </form>
+      <a id="server-guide" href="https://github.com/dustywusty/yak/blob/main/docs/operations.md">Set up a Yak server</a>
     </section>
     <section id="board-view" hidden>
       <div class="bar"><span id="actor"></span><button id="disconnect" class="link">Sign out</button></div>
@@ -26,8 +34,16 @@
         <label>Channel<select id="channel"></select></label>
       </div>
       <section id="list">
-        <div class="bar"><h2>Threads</h2><button id="new-thread" class="primary" hidden>New thread</button></div>
-        <p id="empty" class="muted"></p><ul id="threads"></ul>
+        <div class="bar list-bar">
+          <div class="views" role="group" aria-label="Channel view">
+            <button id="show-threads" aria-pressed="true" aria-controls="threads">Threads</button>
+            <button id="show-tasks" aria-pressed="false" aria-controls="tasks">Tasks</button>
+          </div>
+          <button id="new-thread" class="primary" hidden>New thread</button>
+        </div>
+        <p id="empty" class="muted"></p>
+        <ul id="threads" aria-label="Threads"></ul>
+        <ul id="tasks" aria-label="Tasks" hidden></ul>
       </section>
       <article id="detail" hidden>
         <button id="back" class="link">← Threads</button>

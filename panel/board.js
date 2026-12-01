@@ -1,18 +1,22 @@
 import { OperatorSession, credentialRefusal } from '../shared/operator.js'
 import { clock, createStore } from '../shared/skin-kit.js'
-import { encodeRoute } from '../routes.mjs'
+import { apiOrigin, encodeRoute } from '../routes.mjs'
 
 const $ = id => document.getElementById(id)
 const canceled = () => new DOMException('Session changed', 'AbortError')
 const say = text => { $('status').textContent = text }
 let workspace = null
-let endpoint = ''
+let endpoint = null
+let probe = null
+let reachable = false
 let account = null
 let view = null
 
 function forgetBoard() {
   view?.reader?.abort()
   view?.store?.stop()
+  clearTasks(view)
+  showListMode(false)
   view = null
   $('channel').replaceChildren()
   $('threads').replaceChildren()
@@ -46,15 +50,82 @@ function forget(message = '') {
   $('board-view').hidden = true
   $('login').hidden = false
   $('connect').reset()
-  $('sign-in').disabled = !workspace || !endpoint
+  $('server-address').disabled = false
+  $('credential').removeAttribute('aria-invalid')
+  $('sign-in').disabled = !reachable
   say(message)
 }
 
+function loginState(ready, message, action = '') {
+  reachable = ready
+  $('server-status').textContent = message
+  $('check-server').hidden = !action
+  $('check-server').textContent = action
+  $('connect').hidden = !ready
+  $('sign-in').disabled = !ready || !!account
+}
+
+async function checkServer() {
+  probe?.abort()
+  const current = probe = new AbortController()
+  if (!workspace) return loginState(false, 'Select an Orca workspace to connect.')
+  if (endpoint === null) return loginState(false, 'Reading the server address…')
+  let origin
+  try { origin = apiOrigin(endpoint) } catch {
+    $('server-address').value = ''
+    return loginState(false, 'Enter the address of your Yak server.', 'Use this server')
+  }
+  $('server-address').value = origin
+  loginState(false, 'Checking the server…')
+  try {
+    const response = await orca.plugin.request('yak.request', {op: 'server', endpoint}, {signal: current.signal, timeoutMs: 10000})
+    if (current.signal.aborted) return
+    const {protocol} = unpack(response).data || {}
+    if (protocol?.name !== 'yak' || !protocol.versions?.includes('1')) {
+      return loginState(false, 'This address did not return a Yak v1 server. Check the address.', 'Check again')
+    }
+    loginState(true, '')
+  } catch {
+    if (!current.signal.aborted) loginState(false, 'Couldn’t reach Yak. Check that the server is running or enter another address.', 'Check again')
+  }
+}
+
+$('server-address').oninput = () => {
+  probe?.abort()
+  $('connect').reset()
+  say('')
+  loginState(false, 'Use HTTPS for a remote server, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+}
+$('server-form').onsubmit = async event => {
+  event.preventDefault()
+  if (account) return
+  let next
+  try { next = apiOrigin($('server-address').value.trim()) } catch {
+    loginState(false, 'Enter the server address without a path. Use HTTPS, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+    $('server-address').focus()
+    return
+  }
+  if (next === endpoint) return checkServer()
+  const current = probe = new AbortController()
+  loginState(false, 'Saving the server address…')
+  try {
+    await orca.host.call('settings.set', { key: 'apiUrl', value: next })
+    if (!current.signal.aborted) await readSetting()
+  } catch {
+    if (!current.signal.aborted) loginState(false, 'Couldn’t save the address. Try again or set Yak server URL in Orca’s plugin settings.', 'Try again')
+  }
+}
+$('server-guide').onclick = async event => {
+  event.preventDefault()
+  try { await orca.host.call('shell.openExternal', {url: $('server-guide').href}) }
+  catch { say('You can also find the server setup guide in the plugin README.') }
+}
 function setWorkspace(context) {
   const next = context?.workspaceId || null
   if (workspace !== next) {
     workspace = next
     forget()
+    void checkServer()
   }
   $('workspace').textContent = context?.displayName || 'No workspace'
 }
@@ -63,11 +134,8 @@ function setEndpoint(value) {
   if (next !== endpoint) {
     endpoint = next
     forget()
+    void checkServer()
   }
-  try {
-    const url = new URL(next)
-    $('endpoint').textContent = url.origin
-  } catch { $('endpoint').textContent = 'Set the Yak API URL in plugin settings.' }
 }
 orca.on('workspace.changed', ({ context }) => setWorkspace(context))
 let settingRead = 0
@@ -179,11 +247,13 @@ function preferenceKey(a) {
 
 $('connect').onsubmit = async event => {
   event.preventDefault()
-  if (account || !workspace || !endpoint) return
+  if (account || !workspace || !reachable) return
   const credential = $('credential').value.trim()
   if (!credential) return
   const a = account = { workspace, endpoint, credential }
   $('connect').reset()
+  $('credential').removeAttribute('aria-invalid')
+  $('server-address').disabled = true
   $('sign-in').disabled = true
   say('Connecting…')
   try {
@@ -193,6 +263,8 @@ $('connect').onsubmit = async event => {
     ])
     const me = a.me = identity.data
     const server = discovery.data
+    $('show-tasks').hidden = !server.capabilities?.includes('yak.tasks')
+    a.canReadBriefs = server.capabilities?.includes('yak.tasks.briefs')
     const date = Date.parse(discovery.date)
     const refusal = credentialRefusal(me, server, date)
     if (!refusal) {
@@ -222,7 +294,12 @@ $('connect').onsubmit = async event => {
     $('login').hidden = true
     $('board-view').hidden = false
     say('')
-    if (!boards.length) { say('No visible boards.'); return }
+    if (!boards.length) {
+      $('list').hidden = true
+      $('board').disabled = $('channel').disabled = true
+      say('No boards are visible to this token. Ask your board administrator for read access.')
+      return
+    }
     const lastBoard = saved?.board || saved
     if (boards.some(b => b.id === lastBoard)) {
       $('board').value = lastBoard
@@ -230,7 +307,18 @@ $('connect').onsubmit = async event => {
     }
     selectBoard()
   } catch (error) {
-    if (account === a) forget(error.message)
+    if (account !== a) return
+    if (error.status === 401) {
+      forget('Yak rejected this token. Paste a fresh token for this server.')
+      $('credential').setAttribute('aria-invalid', 'true')
+      $('credential').focus()
+    } else {
+      forget(error.message)
+      if (error.problem?.code === 'transport_unavailable') {
+        say('')
+        void checkServer()
+      }
+    }
   }
 }
 
@@ -244,6 +332,7 @@ $('disconnect').onclick = async () => {
   } else forget()
 }
 window.addEventListener('pagehide', () => {
+  probe?.abort()
   const op = account?.operator
   if (op?.active) void op.end({ keepalive: true })
   forget()
@@ -259,9 +348,11 @@ function remember(v) {
 function selectBoard() {
   const a = account, board = $('board').value
   if (!a || !board || view?.pending) return
+  const mode = view?.mode || 'threads'
   forgetBoard()
+  showListMode(mode === 'tasks')
   say('')
-  const v = view = { a, board, base: '/v1/boards/' + encodeURIComponent(board), ready: false, channel: a.lastChannel || '', thread: '', form: null, pending: null, reader: null, listScroll: 0 }
+  const v = view = { a, board, base: '/v1/boards/' + encodeURIComponent(board), ready: false, channel: a.lastChannel || '', thread: '', form: null, pending: null, reader: null, listScroll: 0, mode, brief: null }
   v.store = createStore({
     boardId: board, syncServerClock: async () => {},
     api: async (method, path, params = {}, signal) => {
@@ -278,6 +369,7 @@ function selectBoard() {
       if (status === 'resyncing' || status === 'unavailable') {
         v.ready = false
         v.reader?.abort()
+        clearTasks(v)
         $('threads').replaceChildren()
         $('messages').replaceChildren()
         $('subject').textContent = ''
@@ -328,6 +420,7 @@ function leaveThread(v) {
 $('channel').onchange = () => {
   if (!view || view.pending) return
   leaveThread(view)
+  clearTasks(view)
   view.channel = $('channel').value
   remember(view)
   say('')
@@ -348,6 +441,87 @@ function reconcile(list, rows, key, make, paint) {
 function text(el, value) {
   if (el.textContent !== value) el.textContent = value
 }
+
+function closeBrief(v) {
+  v.brief?.controller.abort()
+  v.brief = null
+}
+function clearTasks(v) {
+  if (v) closeBrief(v)
+  $('tasks').replaceChildren()
+}
+function showListMode(tasks) {
+  $('show-tasks').setAttribute('aria-pressed', String(tasks))
+  $('show-threads').setAttribute('aria-pressed', String(!tasks))
+  $('tasks').hidden = !tasks
+  $('threads').hidden = tasks
+}
+for (const mode of ['threads', 'tasks']) {
+  $('show-' + mode).onclick = () => {
+    const v = view
+    if (!v?.ready || v.mode === mode || v.thread || v.form) return
+    clearTasks(v)
+    v.mode = mode
+    say('')
+    render(v)
+  }
+}
+
+function openBrief(v, task) {
+  closeBrief(v)
+  const {id, brief_revision: revision, root_redacted: redacted} = task
+  const brief = v.brief = {id, revision, redacted, controller: new AbortController(), text: 'Loading brief…'}
+  if (redacted) { brief.text = 'Brief removed.'; return }
+  if (!v.a.canReadBriefs) { brief.text = 'This server does not provide task briefs.'; return }
+  const path = v.base + '/tasks/' + encodeURIComponent(id) + '/briefs/' + encodeURIComponent(revision)
+  request(v.a, 'GET', path, {signal: brief.controller.signal}).then(({data}) => {
+    if (view !== v || v.brief !== brief) return
+    if (data.task_id !== id || String(data.revision) !== String(revision)) throw Error('Unexpected brief')
+    brief.text = data.redacted ? 'Brief removed.' : data.text
+    render(v)
+  }).catch(error => {
+    if (view !== v || v.brief !== brief) return
+    if ([403, 404].includes(error.status)) {
+      selectBoard()
+      say('This brief is no longer available. Refreshing the board…')
+      return
+    }
+    brief.text = 'Could not load the brief. Close and reopen this task to try again.'
+    render(v)
+  })
+}
+
+function renderTasks(v) {
+  const tasks = v.store.tasks().filter(t => t.board_id === v.board && t.channel_path === v.channel)
+  const selected = tasks.find(t => t.id === v.brief?.id)
+  if (!selected) closeBrief(v)
+  else if (selected.brief_revision !== v.brief.revision || selected.root_redacted !== v.brief.redacted) openBrief(v, selected)
+  $('empty').textContent = !v.channel ? 'No readable channels.' : tasks.length ? '' : 'No tasks in this channel yet.'
+  reconcile($('tasks'), tasks, t => t.id, () => {
+    const li = document.createElement('li'), button = document.createElement('button')
+    button.append(document.createElement('strong'), document.createElement('small'))
+    button.onclick = () => {
+      const task = v.store.S.tasks.get(li.dataset.key)
+      if (!v.ready || !task || view !== v) return
+      if (task.id === v.brief?.id) closeBrief(v)
+      else openBrief(v, task)
+      render(v)
+    }
+    const detail = document.createElement('div')
+    detail.append(document.createElement('p'), document.createElement('small'))
+    li.append(button, detail)
+    return li
+  }, (li, task) => {
+    const button = li.firstChild, detail = li.lastChild, expanded = task.id === v.brief?.id
+    const state = task.state.charAt(0).toUpperCase() + task.state.slice(1)
+    text(button.firstChild, task.title)
+    text(button.lastChild, state + ' · ' + (task.assignee_actor_id ? '@' + v.store.handle(task.assignee_actor_id) : 'Unassigned'))
+    button.setAttribute('aria-expanded', String(expanded))
+    detail.hidden = !expanded
+    text(detail.firstChild, expanded ? v.brief.text : '')
+    text(detail.lastChild, expanded ? task.id : '')
+  })
+}
 const stamp = value => value ? new Date(value).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''
 function render(v) {
   if (view !== v || !v.ready) return
@@ -361,8 +535,6 @@ function render(v) {
     text(option, '#' + c.path)
   })
   $('channel').value = v.channel
-  const rows = [...store.S.threads.values()].filter(t => t.channel_path === v.channel)
-    .sort((a,b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id))
   if (v.thread && !store.thread(v.thread)) leaveThread(v)
   if (v.form && !canPost(v)) closeForm(v)
   const writable = canPost(v)
@@ -373,6 +545,15 @@ function render(v) {
   $('composer').hidden = !form
   $('board').disabled = $('channel').disabled = !!v.pending || form
   $('new-thread').hidden = $('reply').hidden = !writable
+  const tasks = v.mode === 'tasks'
+  showListMode(tasks)
+  if (tasks) {
+    $('new-thread').hidden = $('reply').hidden = true
+    renderTasks(v)
+    return
+  }
+  const rows = [...store.S.threads.values()].filter(t => t.channel_path === v.channel)
+    .sort((a,b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id))
   $('empty').textContent = !channels.length ? 'No readable channels.' : rows.length ? '' : 'No threads in this channel yet.'
   if (form) return
   if (!thread) {
