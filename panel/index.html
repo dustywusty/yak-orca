@@ -26,8 +26,16 @@
         <label>Channel<select id="channel"></select></label>
       </div>
       <section id="list">
-        <div class="bar"><h2>Threads</h2><button id="new-thread" class="primary" hidden>New thread</button></div>
-        <p id="empty" class="muted"></p><ul id="threads"></ul>
+        <div class="bar list-bar">
+          <div class="views" role="group" aria-label="Channel view">
+            <button id="show-threads" aria-pressed="true" aria-controls="threads">Threads</button>
+            <button id="show-tasks" aria-pressed="false" aria-controls="tasks">Tasks</button>
+          </div>
+          <button id="new-thread" class="primary" hidden>New thread</button>
+        </div>
+        <p id="empty" class="muted"></p>
+        <ul id="threads" aria-label="Threads"></ul>
+        <ul id="tasks" aria-label="Tasks" hidden></ul>
       </section>
       <article id="detail" hidden>
         <button id="back" class="link">← Threads</button>

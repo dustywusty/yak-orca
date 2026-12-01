@@ -16,6 +16,7 @@ const operations = {
   messages: ['GET', thread + '/messages'],
   tasks: ['GET', board + '/tasks'],
   task: ['GET', board + '/tasks/:task'],
+  brief: ['GET', board + '/tasks/:task/briefs/:revision'],
   events: ['GET', board + '/events'],
   openSnapshot: ['POST', board + '/snapshots'],
   snapshotPage: ['GET', snapshot],

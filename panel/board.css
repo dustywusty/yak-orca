@@ -36,14 +36,24 @@ button:enabled:hover {filter:brightness(.92)}
 #actor {font-size:12px;font-weight:600}
 .selectors {display:flex;gap:8px;margin:12px 0 25px}
 .selectors label {min-width:0;flex:1}
+.list-bar {flex-wrap:wrap}
+.views {display:flex;gap:12px}
+.views button {background:transparent;color:var(--muted);border:0;border-bottom:2px solid transparent;border-radius:0;padding:5px 0;font-size:16px}
+.views button[aria-pressed="true"] {border-color:var(--accent);color:var(--ink)}
 select {font-weight:500}
 ul,ol {list-style:none;padding:0}
-#threads,#messages {margin-block:12px}
-#threads li,#messages li {border-bottom:1px solid var(--line)}
-#threads button {border:0;border-radius:0;width:100%;padding:11px 1px;text-align:left;background:transparent}
-#threads strong {display:block;font-size:15px}
-#threads small,.meta,#sync,.muted {color:var(--muted)}
-#threads small,.meta {font-weight:400;font-size:12px}
+#threads,#tasks,#messages {margin-block:12px}
+#threads li,#tasks li,#messages li {border-bottom:1px solid var(--line)}
+#threads button,#tasks button {border:0;border-radius:0;width:100%;padding:11px 1px;text-align:left;background:transparent}
+#threads strong,#tasks strong {display:block;font-size:15px}
+#tasks button {position:relative;padding-right:22px}
+#tasks button::after {content:'';position:absolute;right:5px;top:20px;width:6px;height:6px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+#tasks button[aria-expanded="true"]::after {transform:rotate(225deg)}
+#threads small,#tasks small,.meta,#sync,.muted {color:var(--muted)}
+#threads small,#tasks small,.meta {font-weight:400;font-size:12px}
+#tasks p {white-space:pre-wrap;padding:0 1px 12px}
+#tasks li>div {padding-bottom:12px}
+#tasks li>div small {font:11px/1.5 ui-monospace,monospace}
 #messages li {padding:12px 0}
 .meta strong {font-weight:600;color:var(--accent)}
 #messages p {white-space:pre-wrap;margin-top:3px}
