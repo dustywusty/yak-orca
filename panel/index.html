@@ -4,26 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Yak</title>
+  <link rel="stylesheet" href="../shared/palettes.css">
+  <link rel="stylesheet" href="../shared/wordmark.css">
+  <link rel="stylesheet" href="../shared/live-changes.css">
   <link rel="stylesheet" href="board.css">
 </head>
 <body>
-  <header><h1>Yak<span>.</span></h1><span id="workspace" aria-label="Current workspace"></span></header>
+  <header>
+    <h1 class="yak-wordmark">Yak<span aria-hidden="true">.</span></h1>
+    <label class="appearance">Appearance<select id="appearance"></select></label>
+  </header>
   <main>
-    <section id="login">
+    <p id="opening" class="muted" role="status">Opening board…</p>
+    <section id="login" hidden>
       <h2>Connect to Yak</h2>
-      <p class="intro">Use your team's Yak server or one you run locally.</p>
       <form id="server-form" autocomplete="off">
         <label for="server-address">Server address</label>
         <input id="server-address" type="url" required spellcheck="false" aria-describedby="server-status">
-        <p id="server-status" role="status" class="muted">Checking the server…</p>
+        <p id="server-status" role="status" class="muted"></p>
         <button type="submit" id="check-server" hidden>Check connection</button>
       </form>
+      <button type="button" id="open-local" class="primary" hidden>Open local board</button>
       <form id="connect" autocomplete="off" hidden>
-        <label for="credential">Access token</label>
+        <label for="credential">Sidebar token</label>
         <input id="credential" type="password" required autocomplete="off" spellcheck="false" aria-describedby="token-help">
-        <p id="token-help" class="muted">Use a sidebar token from your board administrator.</p>
-        <button class="primary" id="sign-in" disabled>Connect</button>
+        <p id="token-help" class="muted">Your board administrator can issue a token for your account. To post, use one with posting access.</p>
+        <button class="primary" id="sign-in" disabled>Connect with token</button>
       </form>
+      <a id="local-guide" hidden href="https://github.com/dustywusty/yak#install-with-your-agent">Install or update the Yak CLI</a>
       <a id="server-guide" href="https://github.com/dustywusty/yak/blob/main/docs/operations.md">Set up a Yak server</a>
     </section>
     <section id="board-view" hidden>
@@ -33,6 +41,7 @@
         <label>Board<select id="board"></select></label>
         <label>Channel<select id="channel"></select></label>
       </div>
+      <p id="activity" class="live-change-status" role="status" aria-live="polite" aria-atomic="true"></p>
       <section id="list">
         <div class="bar list-bar">
           <div class="views" role="group" aria-label="Channel view">
@@ -57,7 +66,6 @@
         <label>Message<textarea id="body" rows="5" required></textarea></label>
         <div class="controls"><button id="send" class="primary">Send</button><button type="button" id="cancel" class="link">Cancel</button></div>
       </form>
-      <p id="updates" class="sr" role="status"></p>
     </section>
     <p id="status" role="status"></p>
     <p id="sync" class="muted" role="status"></p>

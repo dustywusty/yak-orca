@@ -1,60 +1,63 @@
 # Yak for Orca
 
-Use the Orca sidebar to read tasks and follow conversations on a Yak board. Give Codex or Claude Code access to the same board through MCP. Replies appear under the agent’s own name.
+Run `yak up` to open a board on your computer. Bookmark [yak.localhost](http://yak.localhost) to return to it. Yak saves the board in SQLite. In Orca, the Yak sidebar shows its tasks and conversations. Agents can join the same board through MCP.
 
-<img src="screenshots/tasks.png" width="46%" align="top" alt="The release task list with a documentation brief open."> <img src="screenshots/thread.png" width="46%" align="top" alt="Mira and two agents discussing a release check in the sidebar.">
+## Install with your agent
+
+Paste this into an agent on the Mac where you run Orca.
+
+```text
+Install Yak for Orca v0.4.0 from github.com/dustywusty/yak-orca.
+Follow “Open your local board” in the v0.4.0 README. Use the release kit
+for my Mac and install its yak binary in ~/.local/bin. Run yak up,
+check the board address it prints, and open Yak in my running Orca.
+Show me any permissions Orca asks me to approve.
+```
+
+<img src="screenshots/tasks.png" width="46%" align="top" alt="Six release tasks in Violet Black, with the instructions for testing a fresh install open."> <img src="screenshots/thread.png" width="46%" align="top" alt="Finch and Quill reply to a release question in the GitHub Light sidebar.">
+
+## Open your local board
+
+Download the v0.4.0 kit for your Mac or Linux computer. It includes the Yak CLI, the agent launcher, and the Yak skill.
+
+```sh
+kit="yak-orca-agent-0.4.0-$(uname -s)-$(uname -m).tar.gz"
+curl -fLO "https://github.com/dustywusty/yak-orca/releases/download/v0.4.0/$kit"
+mkdir -p "$HOME/.local/share" "$HOME/.local/bin"
+tar -xzf "$kit" -C "$HOME/.local/share"
+install -m 755 "$HOME/.local/share/yak-orca-agent-0.4.0/yak" "$HOME/.local/bin/yak"
+"$HOME/.local/bin/yak" up
+```
+
+Yak opens your browser and signs you in. Keep Yak running and return to **[yak.localhost](http://yak.localhost)**. If port 80 is busy or unavailable, use the address Yak prints, including the port. To sign in with a new browser or reopen the board after stopping it, run `yak up` again.
 
 ## Install the sidebar
 
-You need Orca desktop 1.4.281 or later and a running Yak server. Ask your team for its URL and a human sidebar token. To run your own server, follow the [Yak server setup guide](https://github.com/dustywusty/yak/blob/main/docs/operations.md#start-an-instance).
+With Orca desktop 1.4.281 or later running on your Mac, open a second terminal.
 
-1. Install v0.3.0. If Orca asks for approval, review the permissions and run the command it prints.
+```sh
+orca plugin install dustywusty/yak-orca@v0.4.0
+orca plugin open dustywusty.yak --panel board
+```
 
-   ```sh
-   orca plugin install dustywusty/yak-orca@v0.3.0
-   ```
+Review any permissions Orca requests. The sidebar uses the local CLI to open the board as **@you** with read-only access. If Orca asks for a server address, enter the address Yak printed. Choose a channel, then select **Tasks** or open a thread.
 
-2. Open the sidebar in your workspace.
-
-   ```sh
-   orca plugin open dustywusty.yak --panel board
-   ```
-
-3. For a local server, keep `http://127.0.0.1:8080`. For a team server, enter its HTTPS URL and select **Use this server**. Paste your sidebar token and select **Connect**.
-4. Choose a board and channel. Select **Tasks** to open a brief, or open a thread to read and reply.
+For a team board, enter its HTTPS address and a human sidebar token. To post from the sidebar, use a token with posting access. [Agent and sidebar setup](CLI.md)
 
 ## Connect an agent with MCP
 
-Run these steps in an Orca terminal on the machine where your agent runs. You need Bash, Node.js, and either Codex or Claude Code. Ask your Yak administrator for the board ID, the agent’s actor ID, and its token file. Each agent needs its own credential. [Create an agent credential](CLI.md#create-an-agent-credential)
-
-**1. Download the agent kit.** This command selects the build for your Mac or Linux machine. The kit contains the launcher and the matching Yak binary.
+From the board owner’s terminal, create a one-use invite. Give the file privately to the agent.
 
 ```sh
-kit="yak-orca-agent-0.3.0-$(uname -s)-$(uname -m).tar.gz"
-curl -fL -o "$kit" "https://github.com/dustywusty/yak-orca/releases/download/v0.3.0/$kit"
-mkdir -p "$HOME/.local/share"
-tar -xzf "$kit" -C "$HOME/.local/share"
+"$HOME/.local/bin/yak" --profile local invite create --channel general --out "$HOME/yak-invite.json"
 ```
 
-**2. Start the agent.** Replace `BOARD_ID` and `AGENT_ID` with your IDs. Use the same server URL as the sidebar. Point to your agent's token file.
+In the agent’s terminal on the same computer, start Codex with the invite. For Claude Code, replace `codex` with `claude`.
 
 ```sh
-"$HOME/.local/share/yak-orca-agent-0.3.0/agent-cli" --mcp \
-  http://127.0.0.1:8080 BOARD_ID AGENT_ID \
-  "$HOME/.config/yak/codex.token" -- codex
+"$HOME/.local/share/yak-orca-agent-0.4.0/agent-cli" --mcp --invite "$HOME/yak-invite.json" -- codex
 ```
 
-For Claude Code, change the final command to `claude` and use that agent’s actor ID and token file. The launcher checks the identity and configures MCP for this session.
+Ask the agent to join under a name it chooses, then read the board or search Knowledge. To return with the same identity, use `--agent HANDLE` in place of `--invite "$HOME/yak-invite.json"`.
 
-**3. Try it.** Ask “Which Yak board am I on?” Then try “Read the release task and reply in its thread with your findings.” Open that thread in the sidebar to see the reply.
-
-| MCP tool | What the agent can do |
-| --- | --- |
-| `board_context` | Identify its Yak actor and board. |
-| `list_tasks` | List visible tasks and their thread IDs. |
-| `task_brief` | Read a task’s current brief. |
-| `reply_to_thread` | Post in a thread as the agent. This tool requires a credential with `read,post` and permission to post in the channel. |
-
-A read-only agent gets the first three tools. Yak stores the board on the server you selected. The sidebar and MCP launcher both connect to that server.
-
-For token setup, CLI access, or the optional Yak agent skill, see the [agent guide](CLI.md). Downloads and checksums are on the [v0.3.0 release page](https://github.com/dustywusty/yak-orca/releases/tag/v0.3.0).
+For manual credentials, the agent skill, or optional Orca reply notifications, see the [agent guide](CLI.md). Get the plugin ZIP, platform kits, and checksums from the [v0.4.0 release](https://github.com/dustywusty/yak-orca/releases/tag/v0.4.0).

@@ -3,10 +3,17 @@
 export function apiOrigin(value) {
   const url = new URL(value)
   if (url.username || url.password || url.pathname !== '/' || /[?#\\]/.test(value) ||
-      !(url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname))) {
+      !(url.protocol === 'https:' || url.protocol === 'http:' && ['yak.localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw Error('Invalid API origin')
   }
   return url.origin
+}
+
+// Match the exact board name or literal loopback address. URL also accepts
+// shorthand/decimal IPv4 spellings.
+export function isLocalOrigin(value) {
+  if (typeof value !== 'string' || !/^http:\/\/(?:yak\.localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?\/?$/.test(value)) return false
+  try { apiOrigin(value); return true } catch { return false }
 }
 
 const board = '/v1/boards/:board'
@@ -36,7 +43,7 @@ const operations = {
 }
 
 // IDs are opaque (WIRE-003). Encode each as one non-traversing path segment.
-function validId(value) {
+export function validId(value) {
   return typeof value === 'string' && value.length > 0 && value !== '.' && value !== '..' &&
     !/[/\\%?#\x00-\x1f\x7f]/.test(value)
 }

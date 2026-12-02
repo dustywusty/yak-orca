@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 function host() {
   const workspace = { workspaceId: 'workspace-a', displayName: 'Worktree A' }
-  const state = window.fixture = { posts: [], commits: 0, failOnce: true, workspace, endpoint: 'http://127.0.0.1:8080' }
+  const state = window.fixture = { posts: [], commits: 0, failOnce: true, workspace, endpoint: 'https://team.example' }
   const board = { id: 'brd_one', name: 'Team' }
   const actor = { id: 'act_one', kind: 'human', handle: 'sam' }
   const thread = { id: 'thr_one', board_id: board.id, channel_path: 'general', title: 'Launch notes', message_count: 1,
@@ -23,24 +23,30 @@ function host() {
   const otherTask = {...task, id: 'task_two', channel_path: 'docs', title: 'Review guide', state: 'blocked', assignee_actor_id: null}
   state.events = []
   state.ops = []
+  state.packets = []
   const me = { actor, credential: { id: 'cred_one', scopes: ['read','post'], board_ids: [board.id],
     expires_at: new Date(Date.now()+3600000).toISOString(), may_manage_credentials: false, may_delegate: false } }
-  const pref = new Map(), receipts = new Map()
+  const preferenceListeners = [], receipts = new Map()
   window.orca = {
     on(name, fn) {
       state.move = id => { workspace.workspaceId = id; fn({ context: { ...workspace } }) }
       queueMicrotask(() => fn({ context: { ...workspace } }))
     },
     settings: { get: async () => state.endpoint, onDidChange(fn) { state.changed = fn } },
-    storage: { get: async k => pref.get(k), set: async (k,v) => pref.set(k,v) },
+    storage: {
+      get: async key => JSON.parse(sessionStorage.getItem('pref-' + key)),
+      set: async (key, value) => { sessionStorage.setItem('pref-' + key, JSON.stringify(value)); preferenceListeners.forEach(fn => fn({key})) },
+      onDidChange: fn => preferenceListeners.push(fn),
+    },
     host: { call: async (name, params) => {
       if (name === 'settings.set') { state.endpoint = params.value; state.changed(); return {ok:true} }
       if (name === 'shell.openExternal') { state.opened = params.url; return {opened:true} }
       return { ...workspace }
     } },
-    plugin: { async request(name, req) {
+    plugin: { async request(name, req, options) {
       if (name !== 'yak.request') throw Error('Invalid method')
       state.ops.push(req.op)
+      state.packets.push(req)
       let status = 200, data = {}
       switch (req.op) {
         case 'server':
@@ -48,11 +54,18 @@ function host() {
           if (state.offline) { status = 503; break }
           data = {protocol: {name: state.wrongServer ? 'other' : 'yak', versions:['1']}, capabilities: ['yak.credentials.restrictions','yak.tasks','yak.tasks.briefs'], limits: {}}
           break
+        case 'localSession':
+          if (state.holdLocal) await new Promise(resolve => { state.releaseLocal = resolve })
+          if (!state.localSupport) { status = 503; data = {code:'local_session_unavailable'}; break }
+          data = {board_id: board.id}; break
         case 'identity':
           if (state.invalidToken) { status = 401; break }
-          data = state.reader ? {...me, credential: {...me.credential, scopes: ['read']}} : me; break
+          data = state.reader || req.auth === 'local' ? {...me, credential: {...me.credential, scopes: ['read']}} : me; break
         case 'boards':
-          if (state.hold) await new Promise(resolve => { state.release = resolve })
+          if (state.hold) {
+            state.directorySignal = options?.signal
+            await new Promise(resolve => { state.release = resolve })
+          }
           data = { boards: state.secondBoard ? [board,{id:'brd_two',name:'Second team'}] : [board] }; break
         case 'board': data = board; break
         case 'actors': data = { actors: [actor] }; break
@@ -64,6 +77,7 @@ function host() {
         case 'closeSnapshot': break
         case 'events':
           await new Promise(r => setTimeout(r, 50))
+          if (req.auth === 'local' && state.localExpired) { status = 503; data = {code:'local_session_unavailable'}; break }
           if (state.resync) { state.resync = false; status = 409; data = { code: 'resync_required' }; break }
           data = { events: state.events.splice(0), next_cursor: 'cursor' }; break
         case 'brief':
@@ -100,7 +114,7 @@ async function check() {
   }
   function empty() {
     return !$('login').hidden && $('board-view').hidden && !$('credential').value && !$('threads').children.length &&
-      !$('messages').children.length && !$('body').value && !$('board').options.length
+      !$('messages').children.length && !$('activity').textContent && !$('body').value && !$('board').options.length
   }
   await until(() => !$('sign-in').disabled, 'host ready')
   fixture.hold = true
@@ -108,6 +122,7 @@ async function check() {
   await until(() => fixture.release, 'pending directory')
   fixture.move('workspace-b')
   fixture.move('workspace-a')
+  if (!fixture.directorySignal?.aborted) throw Error('Workspace switch left the directory request active')
   fixture.hold = false
   fixture.release()
   await new Promise(r => setTimeout(r,75))
@@ -221,6 +236,7 @@ async function checkTasks() {
   await until(() => list.textContent.includes('task_two v1'), 'second channel brief')
   fixture.resync = fixture.denied = true
   await until(() => !list.textContent && $('empty').textContent === 'No readable channels.', 'grant loss clears tasks')
+  if ($('activity').textContent || document.querySelector('[data-yak-recent]')) throw Error('Activity survived grant loss')
   fixture.resync = true
   fixture.denied = false
   await until(() => row(), 'access restored')
@@ -250,10 +266,87 @@ async function checkTasks() {
   if (fixture.ops.some(op => !['server','identity','boards','board','actors','channels','openSnapshot','snapshotPage','closeSnapshot','events','brief'].includes(op))) throw Error('Unexpected request from task view')
 }
 
+async function checkActivity() {
+  const $ = id => document.getElementById(id)
+  async function until(condition, label) {
+    for (let i = 0; i < 160; i++) {
+      if (condition()) return
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    throw Error(label)
+  }
+  function reply(seq) {
+    const message = {id: 'msg_' + seq, thread_id: 'thr_one', board_id: 'brd_one', channel_path: 'general',
+      seq, is_root: false, author_actor_id: 'act_one', created_at: '2026-11-30T16:00:00Z', text: 'Reply ' + seq, revision: '1'}
+    fixture.events.push({id: 'reply-' + seq, type: 'message.created', thread_id: 'thr_one', actor_id: 'act_one',
+      resource: {type: 'message', id: message.id}, payload: {message, thread_title: 'Launch notes'}})
+  }
+  const recent = selector => document.querySelector(selector + '[data-yak-recent]')
+  const activity = () => $('activity')?.textContent || ''
+  fixture.secondBoard = true
+  await until(() => !$('sign-in').disabled, 'Server unavailable')
+  $('credential').value = 'writer'
+  $('sign-in').click()
+  await until(() => $('threads').querySelector('button'), 'No snapshot')
+  if (activity() || recent('li')) throw Error('Snapshot was announced as live activity')
+  reply(2)
+  await until(() => recent('#threads li') && /@sam.*replied.*Launch notes/.test(activity()), 'Live reply did not mark its thread')
+  if (!$('activity').checkVisibility() || $('activity').getAttribute('aria-live') !== 'polite') throw Error('Live feedback hidden or inaccessible')
+  $('threads').querySelector('button').click()
+  await until(() => recent('#messages li')?.textContent.includes('Reply 2'), 'New message missing from opened thread')
+  $('reply').click()
+  const body = $('body')
+  body.value = 'An unsent draft\n'.repeat(80)
+  body.setSelectionRange(7, 15)
+  body.scrollTop = 60
+  const scroll = body.scrollTop
+  reply(3)
+  await until(() => !fixture.events.length && recent('#compose-heading'), 'Open reply did not reflect the active thread')
+  // Cancel must expose the new message already received while writing.
+  if (document.activeElement !== body || body.value !== 'An unsent draft\n'.repeat(80) ||
+      body.selectionStart !== 7 || body.selectionEnd !== 15 || body.scrollTop !== scroll) throw Error('Live feedback disturbed the draft')
+  $('cancel').click()
+  await until(() => recent('[data-live-message="msg_3"]'), 'Reply received while writing is missing')
+  $('reply').click()
+  body.value = 'Posting'
+  fixture.failOnce = false
+  $('send').click()
+  await until(() => $('status').textContent === 'Reply posted.', 'Missing delivery confirmation')
+  reply(4)
+  await until(() => recent('[data-live-message="msg_4"]'), 'Missing next message')
+  if ($('status').textContent !== 'Reply posted.') throw Error('Activity erased the delivery confirmation')
+  $('back').click()
+  $('new-thread').click()
+  $('title').value = 'Draft title'
+  reply(5)
+  await until(() => !fixture.events.length && recent('#compose-heading'), 'New-thread composer missed channel activity')
+  if (document.activeElement !== $('title') || $('title').value !== 'Draft title') throw Error('Activity disturbed the new thread')
+  $('cancel').click()
+  $('show-tasks').click()
+  $('tasks').querySelector('button').click()
+  await until(() => $('tasks').textContent.includes('Instructions'), 'Brief did not open')
+  const task = {...fixture.task, state: 'claimed', revision: '2'}
+  fixture.events.push({id: 'claim-2', type: 'task.claimed', actor_id: 'act_one',
+    resource: {type: 'task', id: task.id}, payload: {task}})
+  await until(() => recent('#tasks li') && /claimed/i.test(activity()), 'Claim did not mark its task')
+  if (!$('tasks').textContent.includes('Instructions')) throw Error('Activity closed the brief')
+  $('board').value = 'brd_two'
+  $('board').dispatchEvent(new Event('change'))
+  await until(() => $('empty').textContent.includes('No tasks'), 'Board failed to switch')
+  if (activity() || recent('li')) throw Error('Live activity crossed board boundaries')
+}
+
 const chrome = process.env.CHROME || [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','/usr/bin/google-chrome','/usr/bin/chromium',
 ].find(existsSync)
-async function runPanel(t, scenario) {
+async function waitForPanel(condition, message) {
+  for (let i = 0; i < 160; i++) {
+    if (condition()) return
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw Error(message)
+}
+async function runPanel(t, scenario, prepare) {
   assert.ok(chrome, 'Set CHROME to a Chromium executable')
   const dir = await mkdtemp(join(tmpdir(),'yak-sidebar-ui-'))
   t.after(() => rm(dir, {recursive:true, force:true, maxRetries:3, retryDelay:100}))
@@ -268,13 +361,14 @@ async function runPanel(t, scenario) {
       res.writeHead(204).end()
       result.resolve(message); return
     }
-    if (!/^\/(?:panel\/(?:index\.html|board\.css|board\.js)|routes\.mjs|shared\/[\w-]+\.js)$/.test(req.url)) {
+    if (!/^\/(?:panel\/(?:index\.html|board\.css|board\.js)|routes\.mjs|shared\/[\w-]+\.(?:js|css))$/.test(req.url)) {
       res.writeHead(404).end(); return
     }
     let body = await readFile(join(plugin,req.url),'utf8')
     if(req.url.endsWith('index.html')) {
-      body = body.replace('<script type="module"', '<script>(' + host.toString() + ')()</script><script type="module"')
-      body += '<script type="module">try { await (' + scenario.toString() + ')(); await fetch("/result",{method:"POST",body:"ok"}) } catch(e) { await fetch("/result",{method:"POST",body:e.message}) }</script>'
+      const prelude = [host, prepare].filter(Boolean).map(fn => '<script>(' + fn.toString() + ')()</script>').join('')
+      body = body.replace('<script type="module"', () => prelude + '<script type="module"')
+      body += '<script type="module">' + waitForPanel.toString() + '\ntry { await (' + scenario.toString() + ')(); await fetch("/result",{method:"POST",body:"ok"}) } catch(e) { await fetch("/result",{method:"POST",body:e.message}) }</script>'
     }
     const mime = {'.html':'text/html','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript'}
     res.writeHead(200,{'content-type':mime[extname(req.url)]}).end(body)
@@ -306,6 +400,11 @@ async function checkSetup() {
     $('check-server').click()
   }
   await until(() => !$('sign-in').disabled, 'Server check did not complete')
+  $('credential').value = 'http://127.0.0.1:8080/#local=sensitive-test-link'
+  $('sign-in').click()
+  await until(() => /browser/i.test($('status').textContent), 'Missing browser-link guidance')
+  if ($('credential').value || document.body.innerText.includes('sensitive-test-link') ||
+      fixture.ops.some(op => op !== 'server')) throw Error('Browser link reached a request or remained visible')
   fixture.offline = true
   $('credential').value = 'unused-token'
   edit('https://down.example')
@@ -345,3 +444,173 @@ async function checkSetup() {
 test('server setup handles offline, wrong service, address changes and expired tokens', {timeout:30000}, t => runPanel(t, checkSetup))
 test('workspace and endpoint changes clear state, and ambiguous writes retry their original intent', {timeout:30000}, t => runPanel(t, check))
 test('read-only tasks follow the channel, brief revision, access and workspace', {timeout:30000}, t => runPanel(t, checkTasks))
+test('live updates identify the task, thread and message while preserving an open reply and its confirmation', {timeout:30000}, t => runPanel(t, checkActivity))
+
+function prepareLocal() {
+  fixture.endpoint = 'http://127.0.0.1:8080'
+  fixture.localSupport = true
+}
+
+async function checkLocal() {
+  const $ = id => document.getElementById(id)
+  const phase = sessionStorage.getItem('phase')
+  if (phase === 'disconnected') {
+    await waitForPanel(() => $('open-local')?.checkVisibility(), 'Disconnect did not survive remount')
+    if (fixture.ops.includes('localSession')) throw Error('Reopened a disconnected local board')
+    $('open-local').click()
+  }
+  await waitForPanel(() => $('channel').options.length > 0, 'Local board did not open automatically')
+  if (!$('new-thread').hidden || !$('actor').textContent.includes('Read only') || $('disconnect').textContent !== 'Disconnect') {
+    throw Error('Managed local session entered operator mode')
+  }
+  if (fixture.packets.some(p => 'credential' in p || !['localSession','server'].includes(p.op) && (p.auth !== 'local' || p.board !== 'brd_one'))) {
+    throw Error('Managed read carried a credential or lost the local board binding')
+  }
+  if (phase === 'disconnected') {
+    fixture.localExpired = true
+    await waitForPanel(() => $('open-local').checkVisibility(), 'Terminal local refresh failure did not offer recovery')
+    const count = fixture.ops.length
+    await new Promise(resolve => setTimeout(resolve, 150))
+    if (fixture.ops.length !== count || !/yak up/i.test($('server-status').textContent)) throw Error('Local recovery loop or missing instructions')
+    return
+  }
+  if (phase === 'connected') {
+    if ($('channel').value !== 'docs') throw Error('Remount forgot the saved channel')
+    $('disconnect').click()
+    await waitForPanel(() => $('open-local')?.checkVisibility(), 'Disconnect did not offer local re-entry')
+    sessionStorage.setItem('phase', 'disconnected')
+  } else {
+    // Let an operator timer fire after sixteen simulated minutes with no input.
+    const now = Date.now
+    Date.now = () => now() + 16 * 60000
+    await new Promise(resolve => setTimeout(resolve, 1150))
+    Date.now = now
+    if ($('board-view').hidden || fixture.ops.includes('revokeSelf')) throw Error('Managed read session expired while idle')
+    $('channel').value = 'docs'
+    $('channel').dispatchEvent(new Event('change'))
+    fixture.move('workspace-b')
+    await waitForPanel(() => $('channel').value === 'general', 'New workspace inherited another channel')
+    fixture.move('workspace-a')
+    await waitForPanel(() => $('channel').value === 'docs', 'Returning workspace lost the channel')
+    sessionStorage.setItem('phase', 'connected')
+  }
+  location.reload()
+  await new Promise(() => {})
+}
+
+function prepareDelayedLocal() {
+  fixture.endpoint = 'http://127.0.0.1:8080'
+  fixture.localSupport = fixture.holdLocal = fixture.holdProbe = true
+}
+
+async function checkDelayedLocal() {
+  const $ = id => document.getElementById(id)
+  function checkOpening() {
+    if ($('login').checkVisibility() || $('board-view').checkVisibility() ||
+        document.body.innerText.includes(fixture.workspace.displayName)) {
+      throw Error('Automatic local startup exposed setup, board content, or the Orca workspace name')
+    }
+    if (!$('opening')?.checkVisibility()) throw Error('Missing board loading status')
+  }
+  await waitForPanel(() => fixture.releaseProbe, 'No local discovery to delay')
+  checkOpening()
+  fixture.holdProbe = false
+  fixture.releaseProbe()
+  await waitForPanel(() => fixture.releaseLocal, 'No local sign-in to delay')
+  checkOpening()
+  const releaseFirst = fixture.releaseLocal
+  fixture.move('workspace-b')
+  await waitForPanel(() => fixture.releaseLocal !== releaseFirst, 'New workspace did not try its own local session')
+  releaseFirst()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  if (fixture.ops.includes('identity') || !$('board-view').hidden) throw Error('Stale workspace opened a board')
+  fixture.endpoint = 'https://hosted.example'
+  fixture.changed()
+  await waitForPanel(() => $('sign-in').checkVisibility() && !$('sign-in').disabled, 'Configured hosted server failed to show token form')
+  fixture.releaseLocal()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  if (fixture.packets.some(p => p.op === 'identity' || p.op === 'localSession' && p.endpoint.startsWith('https:')) ||
+      !$('board-view').hidden) throw Error('Stale local session survived the remote switch')
+  fixture.endpoint = 'http://127.0.0.1:9090'
+  fixture.holdLocal = fixture.localSupport = false
+  fixture.changed()
+  await waitForPanel(() => $('open-local')?.checkVisibility() && /yak up/.test($('server-status').textContent), 'Missing local CLI recovery')
+  if (!$('local-guide').checkVisibility() || $('sign-in').disabled) throw Error('Missing CLI install or manual fallback')
+  const before = fixture.ops.length
+  for (const pasted of ['#local=sample', 'b'.repeat(52)]) {
+    $('credential').value = pasted
+    $('credential').dispatchEvent(new Event('input'))
+    if ($('credential').value || !/browser/i.test($('status').textContent) || fixture.ops.length !== before) {
+      throw Error('Manual token field accepted a local browser sign-in key')
+    }
+  }
+  $('credential').value = 'writer'
+  $('sign-in').click()
+  await waitForPanel(() => !$('new-thread').hidden, 'Could not post through explicit token fallback')
+}
+
+test('local read access opens automatically, survives idle and remount, and respects disconnect', {timeout:30000},
+  t => runPanel(t, checkLocal, prepareLocal))
+test('local sign-in discards stale workspace and endpoint results and supports manual fallback', {timeout:30000},
+  t => runPanel(t, checkDelayedLocal, prepareDelayedLocal))
+
+// The frame uses Orca's asynchronous private store, even when web storage
+// is inaccessible. Drive the OS media query without changing the host OS.
+function prepareAppearance() {
+  Object.defineProperty(window, 'localStorage', {get() { throw new DOMException('Opaque origin', 'SecurityError') }})
+  const media = new EventTarget()
+  media.matches = false
+  const original = matchMedia.bind(window)
+  window.matchMedia = query => query === '(prefers-color-scheme: dark)' ? media : original(query)
+  fixture.setDark = dark => { media.matches = dark; media.dispatchEvent(new Event('change')) }
+  orca.storage.set('yak-color-theme', 'violet-black')
+}
+
+async function checkAppearance() {
+  const picker = document.getElementById('appearance')
+  const root = document.documentElement
+  const storedKey = 'yak-color-theme'
+  const wait = () => new Promise(resolve => setTimeout(resolve, 0))
+  for (let i = 0; i < 100 && picker.value !== 'violet-black'; i++) await wait()
+  if (root.dataset.palette !== 'violet-black') throw Error('Did not restore plugin preference before login')
+  const mark = document.querySelector('h1.yak-wordmark')
+  if (mark?.textContent !== 'Yak.' || !getComputedStyle(mark).fontFamily.includes('Georgia') ||
+      getComputedStyle(mark.firstElementChild).color === getComputedStyle(mark).color) throw Error('Packaged wordmark lost its serif or colored period')
+  await orca.storage.set(storedKey, 'invalid')
+  await wait()
+  if (picker.value !== 'system' || root.dataset.palette !== 'github-light') throw Error('Invalid saved choice did not recover')
+
+  function choose(id) {
+    picker.value = id
+    picker.dispatchEvent(new Event('change'))
+  }
+  const colors = new Set()
+  for (const id of ['yak-light','yak-dark','github-light','latte','nord','mocha','violet-black']) {
+    choose(id)
+    if (root.dataset.palette !== id) throw Error('Inactive palette ' + id)
+    await wait()
+    if (await orca.storage.get(storedKey) !== id) throw Error('Orca did not save ' + id)
+    const bg = getComputedStyle(root).backgroundColor
+    const button = getComputedStyle(document.getElementById('sign-in')).backgroundColor
+    if (bg === 'rgba(0, 0, 0, 0)' || button === bg) throw Error('Missing packaged palette CSS')
+    colors.add(bg + button)
+  }
+  if (colors.size !== 7) throw Error('Sidebar palettes do not recolor surfaces and buttons')
+  choose('system')
+  if (root.dataset.palette !== 'github-light') throw Error('System light palette')
+  fixture.setDark(true)
+  if (root.dataset.palette !== 'nord') throw Error('System change did not update the panel')
+  choose('latte')
+  fixture.setDark(false)
+  if (root.dataset.palette !== 'latte') throw Error('OS change overrode explicit preference')
+
+  await wait()
+  orca.storage.set = async () => { throw Error('unavailable') }
+  choose('yak-dark')
+  await wait()
+  if (root.dataset.palette !== 'yak-dark' || picker.value !== 'yak-dark') throw Error('Unavailable store blocked picker')
+  if (fixture.ops.some(op => op !== 'server')) throw Error('Changing appearance requested board access')
+}
+
+test('the staged panel restores Orca preferences and repaints every palette', {timeout:30000},
+  t => runPanel(t, checkAppearance, prepareAppearance))
