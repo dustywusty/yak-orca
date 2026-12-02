@@ -22,6 +22,11 @@ function fixture(t) {
   writeFileSync(token, 'test fixture', {mode:0o600})
   writeFileSync(join(dir, 'yak'), `#!/bin/sh
 [ "$1" = mcp ] && [ "$2" = --help ] && exit 0
+if [ "$1" = "--agent" ]; then
+  [ "$2" = night-shift ] && [ "$2" = "$YAK_AGENT" ] || exit 33
+  [ -z "$YAK_URL$YAK_TOKEN_FILE$YAK_BOARD" ] || exit 34
+  shift 2
+fi
 [ "$#" -eq 2 ] && [ "$1" = me ] && [ "$2" = --json ] || exit 31
 [ -z "$YAK_TOKEN$ABBY_TOKEN$YAK_PROFILE$ABBY_TOKEN_FILE" ] || exit 32
 printf '%s' "$FIXTURE_IDENTITY"
@@ -29,10 +34,11 @@ printf '%s' "$FIXTURE_IDENTITY"
   for (const provider of ['claude','codex']) {
     writeFileSync(join(dir,provider), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))', {mode:0o700})
   }
-  return (me = identity, command = ['printf','started'], endpoint = 'http://127.0.0.1:8080', ambient = true, mcp = false) => {
+  return (me = identity, command = ['printf','started'], endpoint = 'http://127.0.0.1:8080', ambient = true, mcp = false, named = null, invite = false) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(YAK_|ABBY_)/.test(key)))
-    if (ambient) Object.assign(env, {YAK_TOKEN: 'stale', ABBY_TOKEN: 'legacy', YAK_PROFILE: 'personal', ABBY_TOKEN_FILE: 'stale'})
-    return spawnSync(launcher, [...(mcp ? ['--mcp'] : []),endpoint,'opaque_board-17','opaque-actor-A',token,'--',...command], {
+    if (ambient) Object.assign(env, {YAK_AGENT:'old-agent', YAK_TOKEN: 'stale', ABBY_TOKEN: 'legacy', YAK_PROFILE: 'personal', ABBY_TOKEN_FILE: 'stale'})
+    const binding = invite ? ['--invite', token] : named ? ['--agent', named] : [endpoint, 'opaque_board-17', 'opaque-actor-A', token]
+    return spawnSync(launcher, [...(mcp ? ['--mcp'] : []), ...binding, '--', ...command], {
       encoding: 'utf8',
       env: {...env, PATH: dir + ':' + process.env.PATH, FIXTURE_IDENTITY: JSON.stringify(me)}
     })
@@ -96,4 +102,31 @@ test('launches a provider with an MCP config bound to this session', t => {
     assert.ok(args.includes('--model') && args.includes('example'))
     assert.ok(!result.stdout.includes('test fixture'))
   }
+})
+
+
+test('returns as a saved agent in both plain CLI and MCP launches', t => {
+  const run = fixture(t)
+  const cli = run(identity, ['sh', '-c', 'printf "%s" "$YAK_AGENT:$YAK_TOKEN:$YAK_URL"'], undefined, true, false, 'night-shift')
+  assert.equal(cli.status, 0, cli.stderr)
+  assert.equal(cli.stdout, 'night-shift::')
+  const mcp = run(identity, ['claude'], undefined, true, true, 'night-shift')
+  assert.equal(mcp.status, 0, mcp.stderr)
+  const args = JSON.parse(mcp.stdout)
+  const config = JSON.parse(args[args.indexOf('--mcp-config')+1])
+  assert.deepEqual(config.mcpServers.yak.args, ['--agent', 'night-shift', 'mcp'])
+  const missing = run(identity, ['printf', 'started'], undefined, true, false, 'missing')
+  assert.notEqual(missing.status, 0)
+  assert.equal(missing.stdout, '')
+})
+
+test('launches an invited MCP agent before it has chosen a name', t => {
+  const run = fixture(t)
+  const result = run(identity, ['claude'], undefined, true, true, null, true)
+  assert.equal(result.status, 0, result.stderr)
+  const args = JSON.parse(result.stdout)
+  const {yak} = JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers
+  assert.deepEqual(yak.args, ['mcp', '--invite', join(yak.command, '..', 'actor A.token')])
+  assert.ok(!result.stdout.includes('test fixture'))
+  assert.notEqual(run(identity, ['printf','started'], undefined, true, false, null, true).status, 0)
 })

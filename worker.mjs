@@ -1,15 +1,24 @@
-// The panel supplies one credential per request. The destination comes only from Orca settings.
-import { apiOrigin, decodeRoute } from './routes.mjs'
+// The destination comes only from Orca settings. Local credentials stay in this worker.
+import { Agent, request as httpRequest } from 'node:http'
+import { apiOrigin, decodeRoute, isLocalOrigin } from './routes.mjs'
+import { LocalSession } from './local-session.mjs'
 import { credentialRefusal } from './shared/operator.js'
 import { parseWireJSON } from './shared/wire-json.js'
 
 const bridgeBudget = 1000 * 1024
+const loopbackAgent = new Agent({keepAlive:true})
 const pageKeys = ['limit', 'page_token']
 const channelPath = /^[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/
+const localReads = new Set(['server', 'identity', 'boards', 'board', 'actors', 'channels', 'permissions',
+  'threads', 'thread', 'messages', 'tasks', 'task', 'brief', 'events', 'openSnapshot', 'snapshotPage', 'closeSnapshot'])
 
 function problem(status, code, detail) {
   return { status, data: { code, detail }, date: null, replayed: false }
 }
+
+const endpointChanged = () => problem(409, 'endpoint_changed', 'The Yak server setting changed. Reconnect to continue.')
+const localChanged = () => problem(401, 'local_session_changed', 'Local board access changed. Reconnect to continue.')
+const localUnavailable = () => problem(503, 'local_session_unavailable', 'Couldn’t open a local session. Check that the installed Yak CLI is up to date and yak up is running at this address.')
 
 function keysWithin(object, allowed) {
   return object != null && typeof object === 'object' && !Array.isArray(object) &&
@@ -61,14 +70,14 @@ function validHeaders(headers, posting, revoking) {
 
 class PageTooLarge extends Error {}
 
-async function readResponse(response) {
+async function readResponse(response, privateToken) {
   const result = {
     status: response.status,
     date: response.headers.get('date'),
     replayed: response.headers.get('idempotent-replayed') === 'true',
     data: null,
   }
-  if (!response.body || response.status === 204) return result
+  if (!response.body) return result
   const chunks = []
   let size = 0
   for await (const chunk of response.body) {
@@ -84,23 +93,50 @@ async function readResponse(response) {
       result.data = {code: 'upstream_error', detail: 'The Yak server refused this request.'}
     }
   }
-  if (Buffer.byteLength(JSON.stringify(result)) > bridgeBudget) throw new PageTooLarge()
+  const encoded = JSON.stringify(result)
+  if (Buffer.byteLength(encoded) > bridgeBudget) throw new PageTooLarge()
+  if (privateToken && encoded.includes(JSON.stringify(privateToken).slice(1, -1))) {
+    return problem(502, 'upstream_error', 'The local Yak server returned an invalid response.')
+  }
   return result
 }
 
-async function dispatch(origin, path, method, query, credential, headers, body, signal) {
+// Node's global fetch can use a proxy configured by the process. Local tokens
+// must travel on a direct loopback connection, including when HTTP_PROXY is set.
+function fetchLoopback(url, {method, headers, body, signal}) {
+  if (url.hostname === 'yak.localhost') {
+    headers = {...headers, Host: url.host}
+    url = new URL(url)
+    url.hostname = '127.0.0.1'
+  }
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, {agent:loopbackAgent, method, headers, signal}, res => {
+      const status = res.statusCode
+      if ([301,302,303,307,308].includes(status)) {
+        res.destroy()
+        return reject(Error('Local redirect refused'))
+      }
+      resolve({status, ok:status >= 200 && status < 300, headers:new Headers(res.headers), body:res})
+    })
+    request.on('error', reject)
+    request.end(body)
+  })
+}
+
+async function dispatch(origin, path, method, query, credential, headers, body, signal, direct = false) {
   const url = new URL(path, origin)
   const requestHeaders = { Accept: 'application/json', ...headers }
   if (credential) requestHeaders.Authorization = 'Bearer ' + credential
   if (body != null) requestHeaders['Content-Type'] = 'application/json'
   for (;;) {
     url.search = query.toString()
-    const response = await fetch(url, {
+    const loopback = direct || (url.protocol === 'http:' && url.hostname === 'yak.localhost')
+    const response = await (loopback ? fetchLoopback : fetch)(url, {
       method, headers: requestHeaders, redirect: 'error', signal,
       body: body == null ? undefined : JSON.stringify(body),
     })
     try {
-      return await readResponse(response)
+      return await readResponse(response, direct && credential)
     } catch (error) {
       if (!(error instanceof PageTooLarge)) throw error
       const limit = Number(query.get('limit'))
@@ -115,26 +151,64 @@ async function dispatch(origin, path, method, query, credential, headers, body, 
   }
 }
 
-async function handle(settings, request, hostSignal) {
+async function localRequest(settings, local, request, send, signal) {
+  const bootstrap = request.op === 'localSession'
+  let board = request.board ?? (bootstrap ? null : local.board)
+  const stillConfigured = async () => await settings.get('apiUrl') === local.configured && !local.controller.signal.aborted
+  let rejected
+  for (;;) {
+    let session
+    try { session = await local.get({bootstrap, rejected}) } catch {
+      if (!await stillConfigured()) return endpointChanged()
+      return local.ended ? localChanged() : localUnavailable()
+    }
+    if (!await stillConfigured()) return endpointChanged()
+    signal.throwIfAborted()
+    if (board != null && session.board !== board) return localChanged()
+    board = session.board
+    if (bootstrap) return {status:200, date:null, replayed:false, data:{board_id:board}}
+    const result = await send(session.token)
+    if (!await stillConfigured()) return endpointChanged()
+    if (local.ended || local.board !== board) return localChanged()
+    if (result.status !== 401 || request.op === 'server') return result
+    if (rejected) {
+      local.end(session)
+      return localChanged()
+    }
+    rejected = session
+  }
+}
+
+async function handle(settings, selectLocal, request, hostSignal) {
   const configured = await settings.get('apiUrl')
   if (configured !== request?.endpoint) {
-    return problem(409, 'endpoint_changed', 'The Yak server setting changed. Reconnect to continue.')
+    return endpointChanged()
   }
   let origin, route, query
   try {
     origin = apiOrigin(configured)
   } catch {
-    return problem(400, 'invalid_endpoint', 'Configure a Yak HTTPS origin or an HTTP origin on 127.0.0.1 or [::1].')
+    return problem(400, 'invalid_endpoint', 'Use your local Yak address or a team HTTPS address.')
+  }
+  const bootstrap = request.op === 'localSession'
+  const useLocal = bootstrap || request.auth === 'local'
+  const local = selectLocal(configured, origin, useLocal && isLocalOrigin(configured))
+  if (useLocal && !local) return localUnavailable()
+  if ((request.auth != null && request.auth !== 'local') || (useLocal && request.credential != null)) {
+    return problem(400, 'invalid_request', 'Use one sidebar authentication method.')
+  }
+  if (useLocal && !bootstrap && !localReads.has(request.op)) {
+    return problem(403, 'local_read_only', 'The local sidebar session has read-only access.')
   }
   try {
-    route = decodeRoute(request)
+    if (!bootstrap) route = decodeRoute(request)
     query = queryParams(request.op, request.params ?? {})
   } catch {
     return problem(400, 'invalid_request', 'Unsupported sidebar operation or parameters.')
   }
-  const { method, path } = route
+  const { method, path } = route ?? {}
   const { credential, headers = {}, body } = request
-  if (!(path === '/v1/server' && !credential) &&
+  if (!useLocal && !(path === '/v1/server' && !credential) &&
       (typeof credential !== 'string' || !/^[!-~]+$/.test(credential) || credential.length > 8192)) {
     return problem(401, 'missing_credential', 'Enter a Yak access token.')
   }
@@ -144,9 +218,16 @@ async function handle(settings, request, hostSignal) {
       body != null && !(request.op === 'openSnapshot' && keysWithin(body, [])))) {
     return problem(400, 'invalid_request', 'Unsupported sidebar request body or headers.')
   }
-  const timeout = AbortSignal.timeout(24000)
-  const signal = hostSignal ? AbortSignal.any([hostSignal, timeout]) : timeout
+  const signals = [AbortSignal.timeout(24000)]
+  if (hostSignal) signals.push(hostSignal)
+  if (useLocal) signals.push(local.controller.signal)
+  const signal = AbortSignal.any(signals)
   try {
+    signal.throwIfAborted()
+    if (useLocal) {
+      const send = token => dispatch(origin, path, method, query, path === '/v1/server' ? null : token, headers, body, signal, true)
+      return await localRequest(settings, local, request, send, signal)
+    }
     if (posting || revoking) {
       const get = (path, token) => dispatch(origin, path, 'GET', new URLSearchParams(), token, {}, null, signal)
       const [me, server] = await Promise.all([get('/v1/me', credential), get('/v1/server')])
@@ -162,15 +243,26 @@ async function handle(settings, request, hostSignal) {
         return problem(403, 'operator_refused', 'Only the signed-in credential can be revoked.')
       }
       if (await settings.get('apiUrl') !== configured) {
-        return problem(409, 'endpoint_changed', 'The Yak server setting changed. Reconnect to continue.')
+        return endpointChanged()
       }
     }
     return await dispatch(origin, path, method, query, path === '/v1/server' ? null : credential, headers, body, signal)
   } catch {
+    if (useLocal && local.controller.signal.aborted) return endpointChanged()
     return problem(503, 'transport_unavailable', 'Could not complete the Yak request. Retry with the same intent.')
   }
 }
 
-export default function activate(orca) {
-  orca.panels.handle('yak.request', (request, { signal } = {}) => handle(orca.settings, request, signal))
+export default function activate(orca, options = {}) {
+  let local
+  function reset() {
+    local?.controller.abort()
+    local = null
+  }
+  orca.settings.onDidChange?.(reset)
+  function selectLocal(configured, origin, requested) {
+    if (local && local.configured !== configured) reset()
+    if (requested) return local ??= new LocalSession(configured, origin, options)
+  }
+  orca.panels.handle('yak.request', (request, { signal } = {}) => handle(orca.settings, selectLocal, request, signal))
 }

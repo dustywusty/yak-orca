@@ -1,38 +1,80 @@
+import { themeOptions, watchTheme } from '../shared/appearance.js'
+import { createLiveChanges } from '../shared/live-changes.js'
 import { OperatorSession, credentialRefusal } from '../shared/operator.js'
 import { clock, createStore } from '../shared/skin-kit.js'
-import { apiOrigin, encodeRoute } from '../routes.mjs'
+import { apiOrigin, encodeRoute, isLocalOrigin } from '../routes.mjs'
 
 const $ = id => document.getElementById(id)
 const canceled = () => new DOMException('Session changed', 'AbortError')
 const say = text => { $('status').textContent = text }
-let workspace = null
+let workspace
 let endpoint = null
 let probe = null
 let reachable = false
 let account = null
 let view = null
+let savingPreferences = Promise.resolve()
+let savingDisconnect = Promise.resolve(true)
+const localHelp = 'Couldn’t open your local board. Run yak up with the current Yak CLI, then select Open local board.'
 
-function forgetBoard() {
-  view?.reader?.abort()
-  view?.store?.stop()
-  clearTasks(view)
-  showListMode(false)
-  view = null
+// An Orca frame uses the plugin's private store, shared by its workspaces.
+// Apply changes immediately, including when the host store is unavailable.
+function initAppearance() {
+  const picker = $('appearance')
+  const key = 'yak-color-theme'
+  picker.replaceChildren(...themeOptions.map(([id, label]) => new Option(label, id)))
+  const theme = watchTheme({onChange: choice => { picker.value = choice }})
+
+  let revision = 0
+  let saving = Promise.resolve()
+  async function restore() {
+    const read = ++revision
+    try {
+      await saving
+      const saved = await orca.storage.get(key)
+      if (read !== revision) return
+      theme.set(saved)
+    } catch { /* Keep this frame's selected palette. */ }
+  }
+  picker.addEventListener('change', () => {
+    revision++
+    const choice = picker.value
+    theme.set(choice)
+    saving = saving.then(() => orca.storage.set(key, choice)).catch(() => {})
+  })
+  orca.storage?.onDidChange?.(change => { if (change.key === key) void restore() })
+  void restore()
+}
+initAppearance()
+
+function clearBoardContent(v) {
+  v?.reader?.abort()
+  clearTasks(v)
   $('channel').replaceChildren()
   $('threads').replaceChildren()
   $('messages').replaceChildren()
   $('subject').textContent = ''
-  $('updates').textContent = ''
-  $('sync').textContent = ''
+  delete $('subject').dataset.liveThread
+  delete $('compose-heading').dataset.liveThread
+  delete $('compose-heading').dataset.liveChannel
   $('empty').textContent = ''
-  $('composer').reset()
-  $('body').readOnly = $('title').readOnly = false
   $('composer').hidden = true
   $('detail').hidden = true
-  $('list').hidden = false
-  $('board').disabled = $('channel').disabled = false
   $('new-thread').hidden = true
   $('reply').hidden = true
+}
+
+function forgetBoard() {
+  view?.store?.stop()
+  view?.changes.dispose()
+  clearBoardContent(view)
+  showListMode(false)
+  view = null
+  $('sync').textContent = ''
+  $('composer').reset()
+  $('body').readOnly = $('title').readOnly = false
+  $('list').hidden = false
+  $('board').disabled = $('channel').disabled = false
 }
 
 // On navigation, discard the local session. Sign-out and page close separately
@@ -40,15 +82,16 @@ function forgetBoard() {
 function forget(message = '') {
   const previous = account
   account = null
+  previous?.controller.abort()
   forgetBoard()
   if (previous?.operator?.active && !previous.operator.ending) void previous.operator.end({ unauthorized: true })
-  if (previous) previous.credential = ''
+  if (previous?.credential) previous.credential = ''
   $('actor').textContent = ''
   $('session-note').hidden = true
   $('session-note').textContent = ''
   $('board').replaceChildren()
   $('board-view').hidden = true
-  $('login').hidden = false
+  showOpening(false)
   $('connect').reset()
   $('server-address').disabled = false
   $('credential').removeAttribute('aria-invalid')
@@ -56,52 +99,89 @@ function forget(message = '') {
   say(message)
 }
 
+function showOpening(opening) {
+  $('opening').hidden = !opening
+  $('login').hidden = opening || !$('board-view').hidden
+  if (opening) reachable = false
+}
+
 function loginState(ready, message, action = '') {
+  showOpening(false)
   reachable = ready
   $('server-status').textContent = message
   $('check-server').hidden = !action
   $('check-server').textContent = action
   $('connect').hidden = !ready
   $('sign-in').disabled = !ready || !!account
+  $('open-local').hidden = !ready || !isLocalOrigin(endpoint)
+  $('local-guide').hidden = !isLocalOrigin(endpoint)
 }
 
-async function checkServer() {
+async function checkServer(openLocal = false) {
   probe?.abort()
   const current = probe = new AbortController()
-  if (!workspace) return loginState(false, 'Select an Orca workspace to connect.')
-  if (endpoint === null) return loginState(false, 'Reading the server address…')
+  if (workspace === null) return loginState(false, 'Select an Orca workspace to connect.')
+  if (workspace === undefined || endpoint === null) return showOpening(true)
   let origin
   try { origin = apiOrigin(endpoint) } catch {
     $('server-address').value = ''
     return loginState(false, 'Enter the address of your Yak server.', 'Use this server')
   }
   $('server-address').value = origin
-  loginState(false, 'Checking the server…')
+  if (isLocalOrigin(endpoint)) showOpening(true)
+  else loginState(false, 'Checking the server…')
+  const a = {workspace, endpoint}
+  let discovery
   try {
-    const response = await orca.plugin.request('yak.request', {op: 'server', endpoint}, {signal: current.signal, timeoutMs: 10000})
+    discovery = unpack(await orca.plugin.request('yak.request', {op: 'server', endpoint}, {signal: current.signal, timeoutMs: 10000}))
     if (current.signal.aborted) return
-    const {protocol} = unpack(response).data || {}
+    const {protocol} = discovery.data || {}
     if (protocol?.name !== 'yak' || !protocol.versions?.includes('1')) {
       return loginState(false, 'This address did not return a Yak v1 server. Check the address.', 'Check again')
     }
-    loginState(true, '')
   } catch {
-    if (!current.signal.aborted) loginState(false, 'Couldn’t reach Yak. Check that the server is running or enter another address.', 'Check again')
+    if (!current.signal.aborted) loginState(false, isLocalOrigin(endpoint)
+      ? 'Couldn’t reach your local board. Run yak up in a terminal, then check again.'
+      : 'Couldn’t reach Yak. Check that the server is running or enter another address.', 'Check again')
+    return
+  }
+  if (!isLocalOrigin(a.endpoint)) return loginState(true, '')
+  try {
+    a.prefKey = await preferenceKey(a)
+    await savingDisconnect
+    const disconnected = await orca.storage.get(a.prefKey + '-disconnected').catch(() => true)
+    current.signal.throwIfAborted()
+    if (disconnected && !openLocal) return loginState(true, 'Select Open local board to connect.')
+    if (disconnected) setDisconnected(a, false)
+    const valid = () => !current.signal.aborted
+    await verifyContext(valid)
+    const session = await orca.plugin.request('yak.request', {op: 'localSession', endpoint: a.endpoint}, {signal: current.signal, timeoutMs: 30000})
+    await verifyContext(valid)
+    a.localBoard = unpack(session).data?.board_id
+    if (typeof a.localBoard !== 'string' || !a.localBoard) throw Error('Missing local board')
+    await connectAccount(a, discovery)
+  } catch {
+    if (!current.signal.aborted) loginState(true, localHelp)
   }
 }
 
+$('open-local').onclick = () => { if (!account) void checkServer(true) }
 $('server-address').oninput = () => {
   probe?.abort()
   $('connect').reset()
   say('')
-  loginState(false, 'Use HTTPS for a remote server, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+  loginState(false, 'Use your local Yak address or a team HTTPS address.', 'Use this server')
 }
 $('server-form').onsubmit = async event => {
   event.preventDefault()
   if (account) return
   let next
-  try { next = apiOrigin($('server-address').value.trim()) } catch {
-    loginState(false, 'Enter the server address without a path. Use HTTPS, or HTTP on 127.0.0.1 or [::1].', 'Use this server')
+  try {
+    const value = $('server-address').value.trim()
+    next = apiOrigin(value)
+    if (next.startsWith('http:') && !isLocalOrigin(value)) throw Error('Invalid local address')
+  } catch {
+    loginState(false, 'Enter the local board or team HTTPS address without a path.', 'Use this server')
     $('server-address').focus()
     return
   }
@@ -115,10 +195,12 @@ $('server-form').onsubmit = async event => {
     if (!current.signal.aborted) loginState(false, 'Couldn’t save the address. Try again or set Yak server URL in Orca’s plugin settings.', 'Try again')
   }
 }
-$('server-guide').onclick = async event => {
-  event.preventDefault()
-  try { await orca.host.call('shell.openExternal', {url: $('server-guide').href}) }
-  catch { say('You can also find the server setup guide in the plugin README.') }
+for (const id of ['local-guide','server-guide']) {
+  $(id).onclick = async event => {
+    event.preventDefault()
+    try { await orca.host.call('shell.openExternal', {url: $(id).href}) }
+    catch { say('You can find setup instructions in the Yak README.') }
+  }
 }
 function setWorkspace(context) {
   const next = context?.workspaceId || null
@@ -127,7 +209,6 @@ function setWorkspace(context) {
     forget()
     void checkServer()
   }
-  $('workspace').textContent = context?.displayName || 'No workspace'
 }
 function setEndpoint(value) {
   const next = typeof value === 'string' ? value : ''
@@ -137,7 +218,11 @@ function setEndpoint(value) {
     void checkServer()
   }
 }
-orca.on('workspace.changed', ({ context }) => setWorkspace(context))
+let receivedWorkspace = false
+orca.on('workspace.changed', ({ context }) => { receivedWorkspace = true; setWorkspace(context) })
+void orca.host.call('workspace.readContext', {}).then(context => {
+  if (!receivedWorkspace) setWorkspace(context)
+}).catch(() => { if (!receivedWorkspace) setWorkspace(null) })
 let settingRead = 0
 async function readSetting() {
   const sequence = ++settingRead
@@ -151,25 +236,27 @@ void readSetting()
 
 // Compare the current host context as well as object identity. A round trip to
 // another workspace and back invalidates the original account permanently.
+async function verifyContext(valid) {
+  if (!valid()) throw canceled()
+  const current = await Promise.all([orca.host.call('workspace.readContext', {}), orca.settings.get('apiUrl')])
+  if (!valid()) throw canceled()
+  setWorkspace(current[0])
+  setEndpoint(current[1])
+  if (!valid()) throw canceled()
+}
 async function checkAccount(a) {
-  if (account !== a) throw canceled()
-  let current
-  try {
-    current = await Promise.all([orca.host.call('workspace.readContext', {}), orca.settings.get('apiUrl')])
-  } catch {
+  try { await verifyContext(() => account === a) }
+  catch {
     if (account === a) forget('Orca could not verify the workspace. Reconnect to continue.')
     throw canceled()
   }
-  if (account !== a) throw canceled()
-  setWorkspace(current[0])
-  setEndpoint(current[1])
-  if (account !== a) throw canceled()
 }
 
 function packet(a, method, path, params = {}, body, headers = {}) {
   const query = Object.fromEntries(Object.entries(params).filter(([,v]) => v != null && v !== ''))
   const input = {
-    ...encodeRoute(method, path), endpoint: a.endpoint, credential: a.credential,
+    ...(a.localBoard ? {auth: 'local', board: a.localBoard} : {credential: a.credential}),
+    ...encodeRoute(method, path), endpoint: a.endpoint,
     params: query, headers, ...(body == null ? {} : { body }),
   }
   if (new TextEncoder().encode(JSON.stringify(input)).byteLength > 64 * 1024) {
@@ -188,11 +275,17 @@ function unpack(result) {
 }
 async function request(a, method, path, { params, body, headers, signal } = {}) {
   await checkAccount(a)
-  signal?.throwIfAborted()
+  signal = signal ? AbortSignal.any([signal, a.controller.signal]) : a.controller.signal
+  signal.throwIfAborted()
   const input = packet(a, method, path, params, body, headers)
   const result = await orca.plugin.request('yak.request', input, { timeoutMs: 30000, signal })
-  signal?.throwIfAborted()
+  signal.throwIfAborted()
   await checkAccount(a)
+  if (a.localBoard && (result.status === 401 || ['local_session_unavailable','local_session_changed'].includes(result.data?.code))) {
+    forget()
+    loginState(true, localHelp)
+    throw canceled()
+  }
   if (result.status === 401 && a.me) {
     forget('Your credential expired or was revoked.')
     throw canceled()
@@ -244,36 +337,64 @@ function preferenceKey(a) {
   return crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([a.endpoint, a.workspace])))
     .then(bytes => 'board-' + Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join(''))
 }
+function setDisconnected(a, value) {
+  // A last channel write from another frame must never change explicit sign-out.
+  savingDisconnect = orca.storage.set(a.prefKey + '-disconnected', value).then(() => true, () => false)
+  return savingDisconnect
+}
 
-$('connect').onsubmit = async event => {
+function rejectBrowserLink(value) {
+  if (!/^https?:\/\//i.test(value) && !value.includes('#local=') &&
+      !(isLocalOrigin(endpoint) && /^[a-z2-7]{52}$/.test(value))) return false
+  $('credential').value = ''
+  $('credential').setAttribute('aria-invalid', 'true')
+  say(isLocalOrigin(endpoint)
+    ? 'That value belongs to the browser link from yak up. Choose Open local board here, or enter a sidebar token to post.'
+    : 'Open the sign-in link in your browser. Enter the sidebar token issued for this server here.')
+  $('credential').focus()
+  return true
+}
+$('credential').oninput = () => {
+  $('credential').removeAttribute('aria-invalid')
+  say('')
+  rejectBrowserLink($('credential').value.trim())
+}
+$('connect').onsubmit = event => {
   event.preventDefault()
   if (account || !workspace || !reachable) return
   const credential = $('credential').value.trim()
-  if (!credential) return
-  const a = account = { workspace, endpoint, credential }
+  if (!credential || rejectBrowserLink(credential)) return
+  void connectAccount({workspace, endpoint, credential})
+}
+async function connectAccount(a, localDiscovery) {
+  a.controller = new AbortController()
+  account = a
   $('connect').reset()
   $('credential').removeAttribute('aria-invalid')
   $('server-address').disabled = true
   $('sign-in').disabled = true
-  say('Connecting…')
+  if (!a.localBoard) say('Connecting…')
   try {
     const started = performance.now()
     const [identity, discovery] = await Promise.all([
-      request(a, 'GET', '/v1/me'), request(a, 'GET', '/v1/server'),
+      request(a, 'GET', '/v1/me'), localDiscovery || request(a, 'GET', '/v1/server'),
     ])
+    await checkAccount(a)
     const me = a.me = identity.data
     const server = discovery.data
     $('show-tasks').hidden = !server.capabilities?.includes('yak.tasks')
     a.canReadBriefs = server.capabilities?.includes('yak.tasks.briefs')
     const date = Date.parse(discovery.date)
-    const refusal = credentialRefusal(me, server, date)
-    if (!refusal) {
-      if (!server.capabilities?.includes('yak.credentials.restrictions')) {
-        a.operatorWarning = 'This server does not support credential management restrictions.'
+    if (!a.localBoard) {
+      const refusal = credentialRefusal(me, server, date)
+      if (!refusal) {
+        if (!server.capabilities?.includes('yak.credentials.restrictions')) {
+          a.operatorWarning = 'This server does not support credential management restrictions.'
+        }
+        startOperator(a, me, server, date, started)
+      } else if (!(me.credential?.scopes?.length === 1 && me.credential.scopes[0] === 'read')) {
+        throw new Error(refusal)
       }
-      startOperator(a, me, server, date, started)
-    } else if (!(me.credential?.scopes?.length === 1 && me.credential.scopes[0] === 'read')) {
-      throw new Error(refusal)
     }
     clock.limits.max_wait_ms = Math.min(server.limits?.max_wait_ms ?? 10000, 10000)
     clock.limits.max_page_size = Math.min(server.limits?.max_page_size ?? 16, 16)
@@ -281,15 +402,18 @@ $('connect').onsubmit = async event => {
     let token
     do {
       const { data } = await request(a, 'GET', '/v1/boards', { params: { page_token: token, limit: 16 } })
-      boards.push(...data.boards)
+      boards.push(...data.boards.filter(b => !a.localBoard || b.id === a.localBoard))
       token = data.next_page_token
     } while (token)
-    a.prefKey = await preferenceKey(a)
+    if (a.localBoard && !boards.length) throw Error('Local board unavailable')
+    a.prefKey ??= await preferenceKey(a)
+    await savingPreferences
     const saved = await orca.storage.get(a.prefKey).catch(() => null)
     await checkAccount(a)
+    if (a.localBoard) loginState(true, '')
     $('actor').textContent = '@' + me.actor.handle + (a.operator && me.credential.scopes.includes('post') ? '' : ' · Read only')
     $('disconnect').textContent = a.operator ? 'Revoke & sign out' : 'Disconnect'
-    $('disconnect').title = a.operator ? 'Revoke this access token everywhere it is used' : 'Clear the credential from the sidebar'
+    $('disconnect').title = a.operator ? 'Revoke this access token everywhere it is used' : 'Disconnect this workspace from the board'
     $('board').replaceChildren(...boards.map(b => new Option(b.name, b.id)))
     $('login').hidden = true
     $('board-view').hidden = false
@@ -308,7 +432,10 @@ $('connect').onsubmit = async event => {
     selectBoard()
   } catch (error) {
     if (account !== a) return
-    if (error.status === 401) {
+    if (a.localBoard) {
+      forget()
+      loginState(true, localHelp)
+    } else if (error.status === 401) {
       forget('Yak rejected this token. Paste a fresh token for this server.')
       $('credential').setAttribute('aria-invalid', 'true')
       $('credential').focus()
@@ -325,11 +452,19 @@ $('connect').onsubmit = async event => {
 $('disconnect').onclick = async () => {
   const a = account
   if (!a) return
+  let saved
+  if (isLocalOrigin(a.endpoint)) {
+    saved = setDisconnected(a, true)
+    loginState(true, 'Local board disconnected.')
+  }
   if (a.operator?.active) {
     if (a.operator.ending) return
     say('Signing out…')
     await a.operator.end()
   } else forget()
+  if (saved && !await saved && !account && workspace === a.workspace && endpoint === a.endpoint) {
+    say('Disconnected for now. Orca could not save this preference for the next time you open the sidebar.')
+  }
 }
 window.addEventListener('pagehide', () => {
   probe?.abort()
@@ -342,8 +477,8 @@ for (const type of ['pointerdown', 'keydown', 'input']) {
 }
 
 function remember(v) {
-  const a = v.a, value = { board: v.board, channel: v.channel }
-  a.saving = (a.saving || Promise.resolve()).then(() => orca.storage.set(a.prefKey, value)).catch(() => {})
+  const key = v.a.prefKey, value = {board: v.board, channel: v.channel}
+  savingPreferences = savingPreferences.then(() => orca.storage.set(key, value)).catch(() => {})
 }
 function selectBoard() {
   const a = account, board = $('board').value
@@ -353,6 +488,7 @@ function selectBoard() {
   showListMode(mode === 'tasks')
   say('')
   const v = view = { a, board, base: '/v1/boards/' + encodeURIComponent(board), ready: false, channel: a.lastChannel || '', thread: '', form: null, pending: null, reader: null, listScroll: 0, mode, brief: null }
+  v.changes = createLiveChanges($('board-view'), $('activity'))
   v.store = createStore({
     boardId: board, syncServerClock: async () => {},
     api: async (method, path, params = {}, signal) => {
@@ -362,24 +498,15 @@ function selectBoard() {
       return data
     },
     onChange: () => { if (view === v && v.ready) render(v) },
+    onEvent: event => { if (view === v && v.ready) v.changes.record(event, v.store) },
     onStatus: status => {
       if (view !== v) return
       const wasReady = v.ready
       if (status === 'live') v.ready = true
       if (status === 'resyncing' || status === 'unavailable') {
         v.ready = false
-        v.reader?.abort()
-        clearTasks(v)
-        $('threads').replaceChildren()
-        $('messages').replaceChildren()
-        $('subject').textContent = ''
-        $('channel').replaceChildren()
-        $('composer').hidden = true
-        $('new-thread').hidden = true
-        $('reply').hidden = true
-        $('detail').hidden = true
-        $('empty').textContent = ''
-        $('updates').textContent = ''
+        v.changes.clear()
+        clearBoardContent(v)
       }
       $('sync').textContent = ({
         live: '', resyncing: 'Syncing board…', unavailable: 'Checking board access…', reconnecting: 'Reconnecting…',
@@ -408,6 +535,8 @@ function closeForm(v) {
   v.form = v.pending = null
   $('composer').reset()
   $('composer').hidden = true
+  delete $('compose-heading').dataset.liveThread
+  delete $('compose-heading').dataset.liveChannel
   $('body').readOnly = $('title').readOnly = false
 }
 function leaveThread(v) {
@@ -415,6 +544,7 @@ function leaveThread(v) {
   v.thread = ''
   closeForm(v)
   $('subject').textContent = ''
+  delete $('subject').dataset.liveThread
   $('messages').replaceChildren()
 }
 $('channel').onchange = () => {
@@ -512,6 +642,8 @@ function renderTasks(v) {
     li.append(button, detail)
     return li
   }, (li, task) => {
+    li.dataset.liveTask = task.id
+    if (task.thread_id) li.dataset.liveThread = task.thread_id
     const button = li.firstChild, detail = li.lastChild, expanded = task.id === v.brief?.id
     const state = task.state.charAt(0).toUpperCase() + task.state.slice(1)
     text(button.firstChild, task.title)
@@ -527,6 +659,7 @@ function render(v) {
   if (view !== v || !v.ready) return
   const store = v.store, channels = store.S.channels.filter(c => c.caller_capabilities?.includes('read'))
   if (!channels.some(c => c.path === v.channel)) {
+    if (v.channel) v.changes.clear()
     leaveThread(v)
     v.channel = channels[0]?.path || ''
   }
@@ -555,7 +688,11 @@ function render(v) {
   const rows = [...store.S.threads.values()].filter(t => t.channel_path === v.channel)
     .sort((a,b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id))
   $('empty').textContent = !channels.length ? 'No readable channels.' : rows.length ? '' : 'No threads in this channel yet.'
-  if (form) return
+  if (form) {
+    if (v.form.kind === 'reply') $('compose-heading').dataset.liveThread = v.thread
+    else $('compose-heading').dataset.liveChannel = v.channel
+    return
+  }
   if (!thread) {
     reconcile($('threads'), rows, t => t.id, () => {
       const li = document.createElement('li'), button = document.createElement('button')
@@ -564,6 +701,8 @@ function render(v) {
       li.append(button)
       return li
     }, (li, t) => {
+      li.dataset.liveThread = t.id
+      if (t.task_id) li.dataset.liveTask = t.task_id
       const button = li.firstChild
       button.dataset.thread = t.id
       text(button.firstChild, t.title)
@@ -574,8 +713,8 @@ function render(v) {
     return
   }
   text($('subject'), thread.title)
+  $('subject').dataset.liveThread = thread.id
   const messages = store.messages(thread.id)
-  const previous = $('messages').lastElementChild?.dataset.message
   reconcile($('messages'), messages, m => m.id, () => {
     const li = document.createElement('li'), meta = document.createElement('div')
     meta.className = 'meta'
@@ -583,7 +722,7 @@ function render(v) {
     li.append(meta, document.createElement('p'))
     return li
   }, (li, m) => {
-    li.dataset.message = m.id
+    li.dataset.liveMessage = m.id
     const actor = store.actor(m.author_actor_id)
     text(li.firstChild.firstChild, '@' + store.handle(m.author_actor_id) + (actor?.kind ? ' · ' + actor.kind : ''))
     const time = li.firstChild.lastChild
@@ -591,7 +730,6 @@ function render(v) {
     text(time, stamp(m.created_at))
     text(li.lastChild, m.deleted ? 'Message removed.' : m.text || '')
   })
-  if (previous && messages.at(-1)?.id !== previous) $('updates').textContent = 'New reply in ' + thread.title + '. ' + messages.length + ' messages.'
 }
 async function openThread(v, id) {
   if (view !== v || !v.ready || v.form || !v.store.thread(id)) return
@@ -609,6 +747,7 @@ async function openThread(v, id) {
   } catch (error) {
     if (view !== v || v.reader !== reader || error.name === 'AbortError') return
     if ([403,404].includes(error.status)) {
+      v.changes.clear()
       v.store.S.threads.delete(id)
       v.store.S.msgs.delete(id)
       leaveThread(v)
